@@ -5,10 +5,10 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { estimateSleep, noteGenerationFinished } from './lib/sleep-estimate.js';
-import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, generateImage, isMockGenerator, sendWakeOnLan, getDefaultPrompt, getDefaultSeed } from './lib/generator.js';
+import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, generateImage, isMockGenerator, sendWakeOnLan, getDefaultPrompt, getDefaultSeed } from './lib/generator.js';
 import { ensureAndWait, ensureStatus, isEnsureInProgress, launcherConfig, startEnsure } from './lib/comfyui-launcher.js';
 import { extendPcSleep, readPcSleep } from './lib/pc-power.js';
-import { getDefaultLeaseSession, GpuBusyError } from './lib/gpu-lease.js';
+import { createLeaseSession, GpuBusyError } from './lib/gpu-lease.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -21,7 +21,9 @@ const CLOTHES_DIR = path.join(STORE_DIR, 'clothes');
 const CHARACTERS_DIR = path.join(STORE_DIR, 'characters');
 const GENERATED_DIR = path.join(STORE_DIR, 'generated');
 const PORT = Number(process.env.PORT || 3000);
-const gpuLease = getDefaultLeaseSession();
+const gpuLease = createLeaseSession({
+  freeGpuMemory: () => freeComfyMemoryIfIdle(),
+});
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'heic', 'heif']);
 const MIME = {

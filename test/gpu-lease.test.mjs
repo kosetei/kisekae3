@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { after, test } from 'node:test';
+import { freeComfyMemoryIfIdle } from '../lib/generator.js';
 import {
   createLeaseSession,
   formatGpuBusyMessage,
@@ -9,6 +10,16 @@ import {
   leaseConfig,
   postJson,
 } from '../lib/gpu-lease.js';
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function unreachableError() {
+  const error = new Error('connect refused');
+  error.code = 'ECONNREFUSED';
+  return error;
+}
 
 function listen(server) {
   return new Promise((resolve) => {
@@ -389,3 +400,257 @@ test('postJson は JSON を POST する', async () => {
     await mock.close();
   }
 });
+
+test('使用権なしの生成が終わったら、待ちのあとで VRAM を解放する', async () => {
+  const frees = [];
+  const lease = session({
+    request: async () => {
+      throw unreachableError();
+    },
+    releaseDelayMs: 30,
+    freeGpuMemory: async () => {
+      frees.push(Date.now());
+      return { ok: true };
+    },
+  });
+  await lease.withLease(async () => 'went');
+  assert.equal(frees.length, 0);
+  assert.equal(lease.inspect().needsLocalFree, true);
+  await delay(60);
+  assert.equal(frees.length, 1);
+  assert.equal(lease.inspect().needsLocalFree, false);
+  assert.equal(lease.inspect().bypassed, false);
+});
+
+test('使用権なしの連続生成では、あいだで VRAM を解放しない', async () => {
+  const frees = [];
+  const lease = session({
+    request: async () => {
+      throw unreachableError();
+    },
+    releaseDelayMs: 50,
+    freeGpuMemory: async () => {
+      frees.push(Date.now());
+      return { ok: true };
+    },
+  });
+  await lease.withLease(async () => 'one');
+  await lease.withLease(async () => 'two');
+  assert.equal(frees.length, 0);
+  await delay(90);
+  assert.equal(frees.length, 1);
+});
+
+test('使用権ありの生成ではローカルの /free を呼ばない', async () => {
+  const mock = await startMock((entry, http) => {
+    if (entry.path === '/acquire') {
+      return http.json(200, { token: 'held-token', holder: 'kisekae3', kind: 'comfy' });
+    }
+    if (entry.path === '/release') return http.json(200, { released: true });
+    http.json(404, { error: 'not found' });
+  });
+  const frees = [];
+  try {
+    const lease = session({
+      url: mock.url,
+      releaseDelayMs: 0,
+      freeGpuMemory: async () => {
+        frees.push(1);
+        return { ok: true };
+      },
+    });
+    await lease.withLease(async () => 'ok');
+    await delay(20);
+    assert.equal(frees.length, 0);
+    assert.equal(mock.requests.filter((item) => item.path === '/release').length, 1);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('使用権なしの生成が失敗しても VRAM を解放する', async () => {
+  const frees = [];
+  const lease = session({
+    request: async () => {
+      throw unreachableError();
+    },
+    releaseDelayMs: 0,
+    freeGpuMemory: async () => {
+      frees.push(1);
+      return { ok: true };
+    },
+  });
+  await assert.rejects(() => lease.withLease(async () => {
+    throw new Error('boom');
+  }), /boom/);
+  await delay(20);
+  assert.equal(frees.length, 1);
+});
+
+test('VRAM 解放の失敗は生成を失敗にしない', async () => {
+  const lease = session({
+    request: async () => {
+      throw unreachableError();
+    },
+    releaseDelayMs: 0,
+    freeGpuMemory: async () => {
+      throw new Error('free failed');
+    },
+  });
+  const messages = [];
+  const orig = console.warn;
+  console.warn = (message) => messages.push(String(message));
+  try {
+    const result = await lease.withLease(async () => 'ok');
+    await delay(20);
+    assert.equal(result, 'ok');
+    assert.ok(messages.some((message) => /VRAM を解放できませんでした/.test(message)));
+  } finally {
+    console.warn = orig;
+  }
+});
+
+test('受付が戻って holder なしの 409 なら、解放してから借り直す', async () => {
+  let acquires = 0;
+  const frees = [];
+  const requests = [];
+  const lease = session({
+    releaseDelayMs: 40,
+    request: async (path, payload) => {
+      requests.push({ path, payload });
+      if (path === '/acquire') {
+        acquires += 1;
+        if (acquires === 1) throw unreachableError();
+        if (acquires === 2) {
+          return {
+            status: 409,
+            data: { holder: null, kind: null, blocked_by: ['vram'], queue: [] },
+          };
+        }
+        return { status: 200, data: { token: 'after-free-token', holder: 'kisekae3', kind: 'comfy' } };
+      }
+      if (path === '/release') return { status: 200, data: { released: true } };
+      return { status: 404, data: { error: 'not found' } };
+    },
+    freeGpuMemory: async () => {
+      frees.push(acquires);
+      return { ok: true };
+    },
+  });
+  await lease.withLease(async () => 'bypass');
+  const result = await lease.withLease(async () => {
+    assert.equal(lease.inspect().hasToken, true);
+    return 'held';
+  });
+  assert.equal(result, 'held');
+  assert.equal(acquires, 3);
+  assert.equal(frees.length, 1);
+  assert.equal(frees[0], 2);
+  await delay(70);
+  assert.equal(frees.length, 1);
+  assert.equal(requests.filter((item) => item.path === '/release').length, 1);
+  assert.equal(requests.find((item) => item.path === '/release').payload.token, 'after-free-token');
+});
+
+test('持ち主がいる 409 では、残ったモデルを外して借り直さない', async () => {
+  const frees = [];
+  let acquires = 0;
+  let ran = false;
+  const lease = session({
+    releaseDelayMs: 40,
+    request: async (path) => {
+      if (path === '/acquire') {
+        acquires += 1;
+        if (acquires === 1) throw unreachableError();
+        return {
+          status: 409,
+          data: { holder: 'verify-29', kind: 'strata', blocked_by: ['strata-loaded', 'vram'] },
+        };
+      }
+      return { status: 500, data: { error: 'unexpected' } };
+    },
+    freeGpuMemory: async () => {
+      frees.push(1);
+      return { ok: true };
+    },
+  });
+  await lease.withLease(async () => 'gone');
+  await assert.rejects(
+    () => lease.withLease(async () => {
+      ran = true;
+    }),
+    GpuBusyError,
+  );
+  assert.equal(ran, false);
+  assert.equal(acquires, 2);
+  assert.equal(frees.length, 0);
+  await delay(70);
+  assert.equal(frees.length, 1);
+});
+
+test('freeComfyMemoryIfIdle はキューが空のときだけ /free する', async () => {
+  const mock = await startMock((entry, http) => {
+    if (entry.path === '/queue') {
+      return http.json(200, { queue_running: [], queue_pending: [] });
+    }
+    if (entry.path === '/free') {
+      assert.deepEqual(entry.body, { unload_models: true, free_memory: true });
+      return http.json(200, {});
+    }
+    http.json(404, { error: 'not found' });
+  });
+  try {
+    const result = await freeComfyMemoryIfIdle({ baseUrl: mock.url });
+    assert.deepEqual(result, { ok: true });
+    assert.equal(mock.requests[0].method, 'GET');
+    assert.equal(mock.requests[0].path, '/queue');
+    assert.equal(mock.requests[1].method, 'POST');
+    assert.equal(mock.requests[1].path, '/free');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('freeComfyMemoryIfIdle はキューに仕事があると /free しない', async () => {
+  const mock = await startMock((entry, http) => {
+    if (entry.path === '/queue') {
+      return http.json(200, { queue_running: [['job']], queue_pending: [] });
+    }
+    http.json(500, { error: 'unexpected' });
+  });
+  const messages = [];
+  const orig = console.warn;
+  console.warn = (message) => messages.push(String(message));
+  try {
+    const result = await freeComfyMemoryIfIdle({ baseUrl: mock.url });
+    assert.deepEqual(result, { skipped: 'queue-busy' });
+    assert.equal(mock.requests.some((item) => item.path === '/free'), false);
+    assert.ok(messages.some((message) => /キューが空でない/.test(message)));
+  } finally {
+    console.warn = orig;
+    await mock.close();
+  }
+});
+
+test('freeComfyMemoryIfIdle の失敗は投げない', async () => {
+  const mock = await startMock((entry, http) => {
+    if (entry.path === '/queue') {
+      return http.json(200, { queue_running: [], queue_pending: [] });
+    }
+    if (entry.path === '/free') return http.json(500, { error: 'nope' });
+    http.json(404, { error: 'not found' });
+  });
+  const messages = [];
+  const orig = console.warn;
+  console.warn = (message) => messages.push(String(message));
+  try {
+    const result = await freeComfyMemoryIfIdle({ baseUrl: mock.url });
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'HTTP 500');
+    assert.ok(messages.some((message) => /\/free/.test(message)));
+  } finally {
+    console.warn = orig;
+    await mock.close();
+  }
+});
+
