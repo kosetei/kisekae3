@@ -8,6 +8,7 @@ import { estimateSleep, noteGenerationFinished } from './lib/sleep-estimate.js';
 import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, generateImage, isMockGenerator, sendWakeOnLan, getDefaultPrompt, getDefaultSeed } from './lib/generator.js';
 import { ensureAndWait, ensureStatus, isEnsureInProgress, launcherConfig, startEnsure } from './lib/comfyui-launcher.js';
 import { extendPcSleep, readPcSleep } from './lib/pc-power.js';
+import { getDefaultLeaseSession, GpuBusyError } from './lib/gpu-lease.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -20,6 +21,7 @@ const CLOTHES_DIR = path.join(STORE_DIR, 'clothes');
 const CHARACTERS_DIR = path.join(STORE_DIR, 'characters');
 const GENERATED_DIR = path.join(STORE_DIR, 'generated');
 const PORT = Number(process.env.PORT || 3000);
+const gpuLease = getDefaultLeaseSession();
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'heic', 'heif']);
 const MIME = {
@@ -729,7 +731,7 @@ async function handleGenerate(res, body) {
 
   const actualSeed = seed ?? getDefaultSeed();
   fs.mkdirSync(generatedDir, { recursive: true });
-  const result = await generateImage({
+  const job = {
     characterFile: characterImage.filePath,
     dressFile: path.join(clothesDir, dressFile),
     outDir: generatedDir,
@@ -740,7 +742,27 @@ async function handleGenerate(res, body) {
     seed: actualSeed ?? undefined,
     force,
     disableLora,
-  });
+  };
+  // エンジン起動（start_comfy）では借りない。モデルの読み込みと生成の直前だけ借りる。
+  let result;
+  try {
+    result = isMockGenerator()
+      ? await generateImage(job)
+      : await gpuLease.withLease(() => generateImage(job));
+  } catch (error) {
+    if (error instanceof GpuBusyError) {
+      return json(res, 409, {
+        error: error.message,
+        code: 'gpu_busy',
+        holder: error.details?.holder ?? null,
+        kind: error.details?.kind ?? null,
+        expires_at: error.details?.expires_at ?? null,
+        queue: error.details?.queue ?? [],
+        blocked_by: error.details?.blocked_by ?? [],
+      });
+    }
+    throw error;
+  }
   noteGenerationFinished();
 
   const generatedMetadata = readGeneratedMetadata();
@@ -1226,3 +1248,15 @@ server.listen(PORT, '0.0.0.0', () => {
     }
   }
 });
+
+function shutdown() {
+  if (shutdown.started) return;
+  shutdown.started = true;
+  Promise.resolve(gpuLease.dispose()).finally(() => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  });
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

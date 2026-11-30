@@ -150,7 +150,12 @@ function createPresetId() {
 async function api(path, opts) {
   const res = await fetch(path, opts);
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const error = new Error(data.error || `HTTP ${res.status}`);
+    error.status = res.status;
+    error.data = data;
+    throw error;
+  }
   return data;
 }
 
@@ -2130,8 +2135,14 @@ async function generate(char, dressId, force = false, promptParts = null, dressV
     setStatus(res.status === 'existing'
       ? '生成済みでした'
       : res.mock ? '生成しました（mock）' : '生成しました（ComfyUI）');
+    return true;
   } catch (e) {
-    setStatus(`生成失敗: ${e.message}`);
+    if (e.status === 409 && e.data?.code === 'gpu_busy') {
+      setStatus(e.message);
+    } else {
+      setStatus(`生成失敗: ${e.message}`);
+    }
+    return false;
   } finally {
     state.busy = false;
     renderCharacterView();
@@ -2147,10 +2158,11 @@ async function generateAll() {
   }
   for (const d of missing) {
     if (!generationAvailability().available) break;
-    await generate(char, d.id, false, {
+    const ok = await generate(char, d.id, false, {
       characterPrompt: state.characterPrompt,
       dressPrompt: promptForSettings(promptSettingsForDress(d.id), state.dressPrompt),
     }, d.variants?.[0]?.id || d.id);
+    if (!ok) break;
   }
 }
 
