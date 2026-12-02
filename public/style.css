@@ -116,10 +116,35 @@ a { color: var(--link); }
   padding: 0;
   overflow: hidden;
 }
+.character-grid .character-card .character-card-media {
+  position: relative;
+  display: block;
+  overflow: hidden;
+}
 .character-grid .character-card img {
   display: block;
   height: auto;
   object-fit: initial;
+}
+.character-grid .character-card .character-card-media.is-locked img,
+.character-grid .character-card .character-card-media img.slideshow-incoming {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.character-grid.is-contain .character-card-media.is-locked img,
+.character-grid.is-contain .character-card-media img.slideshow-incoming {
+  object-fit: contain;
+}
+.character-grid .character-card .character-card-media img.slideshow-incoming {
+  opacity: 0;
+  z-index: 1;
+  transition: opacity 0.45s ease;
+}
+.character-grid .character-card .character-card-media img.slideshow-incoming.is-visible {
+  opacity: 1;
 }
 .character-grid .character-card .meta {
   margin: 0;
@@ -148,7 +173,27 @@ a { color: var(--link); }
   margin: 12px 0;
 }
 .character-list-toolbar label { font-size: 13px; font-weight: 600; }
-.character-list-count { color: var(--muted); font-size: 13px; margin-left: auto; }
+.character-list-toolbar-end {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.character-list-count { color: var(--muted); font-size: 13px; }
+.character-slideshow-toggle {
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 10px;
+  border: 1px solid var(--button-border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+.character-slideshow-toggle[aria-pressed="true"] {
+  background: var(--button-bg);
+  color: var(--button-text);
+}
 .character-load-more { position: relative; display: flex; justify-content: center; margin-top: 18px; }
 .character-load-more[hidden] { display: none; }
 .character-load-sentinel { position: absolute; top: 0; left: 0; width: 1px; height: 1px; pointer-events: none; }
@@ -690,6 +735,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 
 @media (prefers-reduced-motion: reduce) {
   .stage-image img.stage-image-overlay { transition-duration: 0.01ms; }
+  .character-grid .character-card .character-card-media img.slideshow-incoming { transition-duration: 0.01ms; }
 }
 
 /* スマホ幅のヘッダー: 1 行に収める。状態は色の点、ボタンはアイコンだけ（文言は読み上げ・タップで確認） */

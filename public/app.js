@@ -20,6 +20,14 @@ let characterListObserver = null;
 let characterMasonry = null;
 let characterListView = null;
 let characterScrollAnchor = null;
+let characterSlideshow = null;
+let characterSlideshowObserver = null;
+let characterSlideshowVisible = new Set();
+let characterSlideshowEnabled = window.CharacterSlideshow
+  ? window.CharacterSlideshow.loadEnabled(localStorage, {
+      reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    })
+  : true;
 // トップのキャラ一覧で最初に表示する数と、無限スクロール・「さらに表示」1 回で追加する数（ランダムも同じ）
 const CHARACTER_PAGE_SIZE = 30;
 // キャラ一覧の読み込み件数・ランダム順・最後に開いたカードなどを再読み込み後も残す
@@ -472,7 +480,7 @@ function sortedCharacterListItems() {
 function characterCardHtml(c, { eager = false } = {}) {
   return `
     <a class="card character-card" href="#/char/${esc(c.id)}" data-character-id="${esc(c.id)}" aria-label="${esc(c.name)}">
-      ${c.iconUrl ? `<img src="${esc(c.iconUrl)}" alt="" loading="${eager ? 'eager' : 'lazy'}" />` : '<div class="noimg">No icon</div>'}
+      ${c.iconUrl ? `<span class="character-card-media"><img src="${esc(window.CharacterSlideshow ? window.CharacterSlideshow.listDisplayUrl(c.iconUrl) : c.iconUrl)}" alt="" loading="${eager ? 'eager' : 'lazy'}" /></span>` : '<div class="noimg">No icon</div>'}
       <div class="meta">
         <span class="count">${generatedCount(c)} / ${state.catalog.clothes.length} 生成済み</span>
       </div>
@@ -488,6 +496,7 @@ function resetCharacterList() {
 }
 
 function teardownCharacterList() {
+  stopCharacterSlideshow();
   characterGridResizeObserver?.disconnect();
   characterGridResizeObserver = null;
   characterListObserver?.disconnect();
@@ -512,8 +521,12 @@ function setupCharacterMasonry(grid) {
     const cards = [...pending];
     pending.clear();
     const spans = cards.map((card) => {
-      const image = card.querySelector('img');
-      const imageHeight = image
+      const media = card.querySelector('.character-card-media');
+      const image = media?.querySelector('img:not(.slideshow-incoming)') || card.querySelector('img');
+      // スライドショーで高さを固定したあとは、差し替えた画像の縦横比でレイアウトが動かないようにする
+      const imageHeight = media?.classList.contains('is-locked')
+        ? media.getBoundingClientRect().height
+        : image
         ? image.naturalWidth && image.naturalHeight
           ? image.getBoundingClientRect().width * image.naturalHeight / image.naturalWidth
           : image.complete
@@ -625,6 +638,7 @@ function loadMoreCharacters({ focus = false } = {}) {
   state.characterLoadedCount = start + next.length;
   const newCards = [...view.grid.querySelectorAll('.character-card')].slice(start);
   characterMasonry?.addCards(newCards);
+  observeSlideshowCards(newCards);
   updateCharacterLoadMore({ announce: true });
   persistCharacterListState();
   if (focus) newCards[0]?.focus();
@@ -643,6 +657,171 @@ function observeCharacterSentinel() {
       observer.observe(view.sentinel);
     }
   }));
+}
+
+function prefersReducedMotion() {
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function onSlideshowVisibility() {
+  characterSlideshow?.refresh();
+  updateSlideshowToggle();
+}
+
+function onSlideshowConnection() {
+  characterSlideshow?.refresh();
+  updateSlideshowToggle();
+}
+
+function updateSlideshowToggle() {
+  const button = app.querySelector('#character-slideshow-toggle');
+  if (!button) return;
+  button.setAttribute('aria-pressed', String(characterSlideshowEnabled));
+  const reason = characterSlideshow?.pausedReason();
+  button.title = reason === 'network'
+    ? '回線が遅いため停止中です。切り替えはオンのままです'
+    : '一覧で見えているキャラの画像を切り替えます';
+}
+
+function bindSlideshowToggle() {
+  const button = app.querySelector('#character-slideshow-toggle');
+  if (!button) return;
+  button.addEventListener('click', () => {
+    characterSlideshowEnabled = !characterSlideshowEnabled;
+    window.CharacterSlideshow?.saveEnabled(localStorage, characterSlideshowEnabled);
+    characterSlideshow?.refresh();
+    updateSlideshowToggle();
+  });
+  updateSlideshowToggle();
+}
+
+function observeSlideshowCards(cards) {
+  if (!characterSlideshowObserver) return;
+  cards.forEach((card) => characterSlideshowObserver.observe(card));
+}
+
+function currentCardImageUrl(card) {
+  const images = [...card.querySelectorAll('.character-card-media img')];
+  const current = images.find((img) => !img.classList.contains('slideshow-incoming')) || images[images.length - 1];
+  return current?.getAttribute('src') || '';
+}
+
+function fadeCharacterCardImage(card, nextUrl) {
+  return new Promise((resolve) => {
+    const media = card.querySelector('.character-card-media');
+    if (!media || !media.isConnected) {
+      resolve();
+      return;
+    }
+    const current = [...media.querySelectorAll('img')].find((img) => !img.classList.contains('slideshow-incoming'));
+    if (!current || current.getAttribute('src') === nextUrl) {
+      resolve();
+      return;
+    }
+    const height = media.getBoundingClientRect().height;
+    if (height) {
+      media.style.height = `${height}px`;
+      media.classList.add('is-locked');
+    }
+    const next = document.createElement('img');
+    next.alt = '';
+    next.className = 'slideshow-incoming';
+    next.decoding = 'async';
+    let settled = false;
+    let revealed = false;
+    const settle = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (!ok || !media.isConnected) {
+        next.remove();
+        resolve();
+        return;
+      }
+      next.classList.remove('slideshow-incoming', 'is-visible');
+      if (current.isConnected) current.remove();
+      resolve();
+    };
+    const reveal = () => {
+      if (revealed) return;
+      revealed = true;
+      if (prefersReducedMotion()) {
+        settle(true);
+        return;
+      }
+      const finish = (event) => {
+        if (event && event.propertyName && event.propertyName !== 'opacity') return;
+        next.removeEventListener('transitionend', finish);
+        settle(true);
+      };
+      next.addEventListener('transitionend', finish);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => next.classList.add('is-visible'));
+      });
+      setTimeout(finish, 700);
+    };
+    next.addEventListener('load', reveal, { once: true });
+    next.addEventListener('error', () => settle(false), { once: true });
+    media.appendChild(next);
+    next.src = nextUrl;
+    if (next.complete && next.naturalWidth) reveal();
+  });
+}
+
+function stopCharacterSlideshow() {
+  characterSlideshow?.stop();
+  characterSlideshow = null;
+  characterSlideshowObserver?.disconnect();
+  characterSlideshowObserver = null;
+  characterSlideshowVisible = new Set();
+  document.removeEventListener('visibilitychange', onSlideshowVisibility);
+  const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  connection?.removeEventListener?.('change', onSlideshowConnection);
+}
+
+function startCharacterSlideshow() {
+  stopCharacterSlideshow();
+  const CS = window.CharacterSlideshow;
+  const grid = characterListView?.grid;
+  if (!CS || !grid) return;
+
+  if ('IntersectionObserver' in window) {
+    characterSlideshowObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const id = entry.target.dataset.characterId;
+        if (!id) continue;
+        if (entry.isIntersecting && entry.intersectionRatio >= CS.VISIBLE_RATIO) {
+          characterSlideshowVisible.add(id);
+        } else if (entry.intersectionRatio < CS.VISIBLE_RATIO) {
+          characterSlideshowVisible.delete(id);
+        }
+      }
+    }, { threshold: [0, CS.VISIBLE_RATIO, 1] });
+    observeSlideshowCards([...grid.querySelectorAll('.character-card')]);
+  }
+
+  const connection = () => navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
+  connection()?.addEventListener?.('change', onSlideshowConnection);
+  document.addEventListener('visibilitychange', onSlideshowVisibility);
+
+  characterSlideshow = CS.createSlideshow({
+    getConnection: connection,
+    isHidden: () => document.hidden,
+    isEnabled: () => characterSlideshowEnabled,
+    getVisibleIds: () => [...characterSlideshowVisible],
+    getUrls: (id) => CS.imageUrlsForCharacter(findCharacter(id)),
+    getCurrentUrl: (id) => {
+      const card = grid.querySelector(`.character-card[data-character-id="${CSS.escape(id)}"]`);
+      return card ? currentCardImageUrl(card) : '';
+    },
+    switchTo: (id, url) => {
+      if (!grid.isConnected) return Promise.resolve();
+      const card = grid.querySelector(`.character-card[data-character-id="${CSS.escape(id)}"]`);
+      if (!card) return Promise.resolve();
+      return fadeCharacterCardImage(card, url);
+    },
+  });
+  characterSlideshow.start();
+  updateSlideshowToggle();
 }
 
 function renderCharacterList() {
@@ -674,7 +853,10 @@ function renderCharacterList() {
           <option value="generated" ${state.characterSort === 'generated' ? 'selected' : ''}>生成数が多い順</option>
           <option value="recent" ${state.characterSort === 'recent' ? 'selected' : ''}>最近生成した順</option>
         </select>`}
-        <span class="character-list-count">${items.length}キャラ</span>
+        <span class="character-list-toolbar-end">
+          <span class="character-list-count">${items.length}キャラ</span>
+          <button type="button" id="character-slideshow-toggle" class="character-slideshow-toggle" aria-pressed="${characterSlideshowEnabled ? 'true' : 'false'}" title="一覧で見えているキャラの画像を切り替えます">スライドショー</button>
+        </span>
       </div>`
     : '';
   const loadMore = `<div class="character-load-more">
@@ -742,6 +924,8 @@ function renderCharacterList() {
   app.querySelectorAll('.catalog-folder').forEach((button) => {
     button.addEventListener('click', selectCatalogFolder);
   });
+  bindSlideshowToggle();
+  startCharacterSlideshow();
 }
 
 function renderUploadPage() {
