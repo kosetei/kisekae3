@@ -9,9 +9,10 @@
   const FADE_MS = 1500;
   const VISIBLE_RATIO = 0.5;
 
-  // サムネイル（#32）ができたら、一覧用 URL への差し替えはここだけで行う
+  // 一覧・小さな服画像は /thumb/ の縮小 WebP を使う（大きいメイン画像と生成用は /store/ のまま）
   function listDisplayUrl(url) {
-    return url;
+    if (typeof url !== 'string' || !url.startsWith('/store/')) return url;
+    return `/thumb/${url.slice('/store/'.length)}`;
   }
 
   function imageUrlsForCharacter(character) {

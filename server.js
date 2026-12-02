@@ -9,6 +9,7 @@ import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfId
 import { ensureAndWait, ensureStatus, isEnsureInProgress, launcherConfig, startEnsure } from './lib/comfyui-launcher.js';
 import { extendPcSleep, readPcSleep } from './lib/pc-power.js';
 import { createLeaseSession, GpuBusyError } from './lib/gpu-lease.js';
+import { createThumbnailer, thumbnailConfig } from './lib/thumbnails.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -23,6 +24,10 @@ const GENERATED_DIR = path.join(STORE_DIR, 'generated');
 const PORT = Number(process.env.PORT || 3000);
 const gpuLease = createLeaseSession({
   freeGpuMemory: () => freeComfyMemoryIfIdle(),
+});
+const thumbnails = createThumbnailer({
+  storeDir: STORE_DIR,
+  ...thumbnailConfig(),
 });
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'heic', 'heif']);
@@ -603,7 +608,9 @@ function handleDeleteGeneratedImage(res, body) {
   const preferences = readGeneratedPreferences();
   const metadata = readGeneratedMetadata();
   const owner = generatedImageOwner(request.character, request.dress, request.file);
-  fs.unlinkSync(path.join(GENERATED_DIR, request.character, request.file));
+  const generatedPath = path.join(GENERATED_DIR, request.character, request.file);
+  thumbnails.removeFor(generatedPath);
+  fs.unlinkSync(generatedPath);
   invalidateCatalogCache();
   let preferencesChanged = false;
   for (const variantId of clothingVariantIds(request.dress)) {
@@ -787,6 +794,7 @@ async function handleGenerate(res, body) {
   writePromptSettings(promptSettings);
 
   const createdAt = fs.statSync(path.join(generatedDir, result.file)).mtime.toISOString();
+  thumbnails.prefetch(path.join(generatedDir, result.file));
   return json(res, 200, {
     status: 'generated',
     mock: Boolean(result.mock),
@@ -878,6 +886,7 @@ function handleUpload(res, body) {
     throw error;
   }
   invalidateCatalogCache();
+  thumbnails.prefetch(path.join(targetDir, file));
   if (requestedAlias?.trim()) {
     try {
       const metadata = readCatalogMetadata();
@@ -1096,6 +1105,17 @@ function serveFile(res, baseDir, urlPath) {
   fs.createReadStream(target).pipe(res);
 }
 
+async function serveThumbnail(res, urlPath) {
+  const result = await thumbnails.serve(urlPath);
+  if (result.error === 'forbidden') return json(res, 403, { error: 'forbidden' });
+  if (result.error) return json(res, 404, { error: 'not found' });
+  res.writeHead(200, {
+    'Content-Type': result.mime,
+    'Cache-Control': result.fallback ? 'no-store' : 'public, max-age=86400',
+  });
+  fs.createReadStream(result.file).pipe(res);
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -1227,6 +1247,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/upload' && req.method === 'POST') {
       return handleUpload(res, await readBody(req));
+    }
+    if (pathname.startsWith('/thumb/')) {
+      return await serveThumbnail(res, pathname.slice('/thumb/'.length));
     }
     if (pathname.startsWith('/store/')) {
       return serveFile(res, STORE_DIR, pathname.slice('/store'.length));
