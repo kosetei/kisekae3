@@ -3,9 +3,10 @@
   'use strict';
 
   const STORAGE_KEY = 'kisekae3-character-slideshow';
-  const TICK_MS = 1000;
-  const SLOW_TICK_MS = 4000;
-  const COOLDOWN_MS = 8000;
+  const TICK_MS = 5000;
+  const SLOW_TICK_MS = 15000;
+  const COOLDOWN_MS = 20000;
+  const FADE_MS = 1500;
   const VISIBLE_RATIO = 0.5;
 
   // サムネイル（#32）ができたら、一覧用 URL への差し替えはここだけで行う
@@ -212,6 +213,7 @@
     TICK_MS,
     SLOW_TICK_MS,
     COOLDOWN_MS,
+    FADE_MS,
     VISIBLE_RATIO,
     listDisplayUrl,
     imageUrlsForCharacter,

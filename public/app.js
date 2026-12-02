@@ -757,7 +757,8 @@ function fadeCharacterCardImage(card, nextUrl) {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => next.classList.add('is-visible'));
       });
-      setTimeout(finish, 700);
+      const fadeMs = window.CharacterSlideshow?.FADE_MS || 1500;
+      setTimeout(finish, fadeMs + 300);
     };
     next.addEventListener('load', reveal, { once: true });
     next.addEventListener('error', () => settle(false), { once: true });

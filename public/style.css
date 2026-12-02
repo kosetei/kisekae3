@@ -141,7 +141,7 @@ a { color: var(--link); }
 .character-grid .character-card .character-card-media img.slideshow-incoming {
   opacity: 0;
   z-index: 1;
-  transition: opacity 0.45s ease;
+  transition: opacity 1.5s ease;
 }
 .character-grid .character-card .character-card-media img.slideshow-incoming.is-visible {
   opacity: 1;
