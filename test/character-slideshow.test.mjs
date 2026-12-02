@@ -64,7 +64,7 @@ test('クールダウン中のカードは選ばない', () => {
   ]);
   assert.deepEqual(
     Array.from(Slideshow.eligibleIds(['a', 'b', 'c', 'd'], {
-      now: 1000 + 8000 - 1,
+      now: 1000 + 20000 - 1,
       lastSwitchedAt: last,
       urlsById,
     })),
@@ -72,7 +72,7 @@ test('クールダウン中のカードは選ばない', () => {
   );
   assert.deepEqual(
     Array.from(Slideshow.eligibleIds(['a', 'b', 'd'], {
-      now: 1000 + 8000,
+      now: 1000 + 20000,
       lastSwitchedAt: last,
       urlsById,
     })),
@@ -80,26 +80,26 @@ test('クールダウン中のカードは選ばない', () => {
   );
   assert.deepEqual(
     Array.from(Slideshow.eligibleIds(['a', 'd'], {
-      now: 10_000,
+      now: 30_000,
       lastSwitchedAt: last,
       urlsById,
       busyIds: new Set(['d']),
     })),
     ['a'],
   );
-  assert.equal(Slideshow.isOnCooldown(1000, 5000, 8000), true);
-  assert.equal(Slideshow.isOnCooldown(1000, 9000, 8000), false);
-  assert.equal(Slideshow.isOnCooldown(undefined, 9000, 8000), false);
+  assert.equal(Slideshow.isOnCooldown(1000, 15000, 20000), true);
+  assert.equal(Slideshow.isOnCooldown(1000, 21000, 20000), false);
+  assert.equal(Slideshow.isOnCooldown(undefined, 21000, 20000), false);
   assert.equal(Slideshow.pickId(['a', 'b', 'c'], () => 0), 'a');
   assert.equal(Slideshow.pickId(['a', 'b', 'c'], () => 0.999), 'c');
   assert.equal(Slideshow.pickId([]), null);
 });
 
 test('回線と表示状態で間隔と実行可否を決める', () => {
-  assert.equal(Slideshow.slideshowDelayMs(null), 1000);
-  assert.equal(Slideshow.slideshowDelayMs({}), 1000);
-  assert.equal(Slideshow.slideshowDelayMs({ effectiveType: '4g' }), 1000);
-  assert.equal(Slideshow.slideshowDelayMs({ effectiveType: '3g' }), 4000);
+  assert.equal(Slideshow.slideshowDelayMs(null), 5000);
+  assert.equal(Slideshow.slideshowDelayMs({}), 5000);
+  assert.equal(Slideshow.slideshowDelayMs({ effectiveType: '4g' }), 5000);
+  assert.equal(Slideshow.slideshowDelayMs({ effectiveType: '3g' }), 15000);
   assert.equal(Slideshow.slideshowDelayMs({ effectiveType: '2g' }), null);
   assert.equal(Slideshow.slideshowDelayMs({ effectiveType: 'slow-2g' }), null);
   assert.equal(Slideshow.slideshowDelayMs({ saveData: true, effectiveType: '4g' }), null);
@@ -145,7 +145,7 @@ test('スケジューラは見えるカードを 1 枚ずつ切り替え、隠�
   const slideshow = Slideshow.createSlideshow({
     now: () => now,
     random: () => 0,
-    cooldownMs: 8000,
+    cooldownMs: 20000,
     getConnection: () => connection,
     isHidden: () => hidden,
     isEnabled: () => enabled,
@@ -165,7 +165,7 @@ test('スケジューラは見えるカードを 1 枚ずつ切り替え、隠�
 
   slideshow.start();
   assert.equal(scheduled.length, 1);
-  assert.equal(scheduled[0].ms, 1000);
+  assert.equal(scheduled[0].ms, 5000);
 
   scheduled[0].fn();
   await Promise.resolve();
@@ -189,16 +189,16 @@ test('スケジューラは見えるカードを 1 枚ずつ切り替え、隠�
   assert.equal(scheduled.length, queued);
 
   hidden = false;
-  now += 8000;
+  now += 20000;
   slideshow.refresh();
-  assert.equal(scheduled.at(-1).ms, 1000);
+  assert.equal(scheduled.at(-1).ms, 5000);
   scheduled.at(-1).fn();
   await Promise.resolve();
   assert.equal(switched.at(-1)[0], 'a');
 
   connection = { effectiveType: '3g' };
   slideshow.refresh();
-  assert.equal(scheduled.at(-1).ms, 4000);
+  assert.equal(scheduled.at(-1).ms, 15000);
 
   connection = { saveData: true };
   slideshow.refresh();
