@@ -438,6 +438,18 @@ function scanCatalog() {
   }
   characters.sort((a, b) => naturalSort(a.id, b.id));
 
+  // 服ごとの生成回数（全キャラの生成画像枚数の合計）。並び替え用。カタログキャッシュと一緒に更新される
+  const generatedCounts = new Map();
+  for (const character of characters) {
+    for (const [dressId, versions] of Object.entries(character.generated || {})) {
+      if (!Array.isArray(versions) || !versions.length) continue;
+      generatedCounts.set(dressId, (generatedCounts.get(dressId) || 0) + versions.length);
+    }
+  }
+  for (const dress of clothes) {
+    dress.generatedCount = generatedCounts.get(dress.id) || 0;
+  }
+
   const result = {
     clothes,
     clothingImages,

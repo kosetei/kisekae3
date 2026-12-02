@@ -9,6 +9,9 @@ const pageNavLinks = [
 ];
 const savedCharacterLayout = localStorage.getItem('kisekae3-character-layout');
 const savedDressFilter = localStorage.getItem('kisekae3-dress-filter');
+const savedClothesSort = window.ClothesSort
+  ? window.ClothesSort.loadSort(localStorage)
+  : 'default';
 // ComfyUI の状態。unknown: まだ確認できていない / ready: 応答あり（mock を含む）/ down: 応答なし
 // starting: 起動待ち（オンデマンド起動 #10 用。今は設定する処理はない）
 const COMFYUI_STATES = ['unknown', 'ready', 'down', 'starting'];
@@ -55,6 +58,8 @@ const state = {
   dressFolderAll: false,
   // auto は ComfyUI の状態で「すべて」/「生成済みだけ」を切り替える。明示的に選んだ値は auto を選び直すまで尊重する
   dressFilter: ['auto', 'all', 'generated', 'ungenerated'].includes(savedDressFilter) ? savedDressFilter : 'auto',
+  clothesSort: savedClothesSort,
+  clothesRandomIds: [],
   comfyui: loadCachedComfyuiStatus(),
   currentCharacter: null, // char id when on character view
   selectedDress: null,    // dress id on character view
@@ -322,7 +327,63 @@ function scopedDressesForCharacter() {
   const scopedDresses = state.dressFolderAll
     ? dressFolders.flatMap(([, items]) => items)
     : dressFolders.find(([group]) => group === state.dressFolder)?.[1] || [];
-  return { dressFolders, scopedDresses };
+  return { dressFolders, scopedDresses: sortVisibleClothes(scopedDresses) };
+}
+
+function sortVisibleClothes(items) {
+  const CS = window.ClothesSort;
+  if (!CS) return items;
+  if (state.clothesSort === 'random') {
+    const merged = CS.mergeRandomIds(state.catalog.clothes, state.clothesRandomIds);
+    if (merged.added.length || merged.ids.length !== state.clothesRandomIds.length) {
+      state.clothesRandomIds = merged.ids;
+    }
+  }
+  return CS.sortClothes(items, state.clothesSort, {
+    characters: state.catalog.characters,
+    randomIds: state.clothesRandomIds,
+  });
+}
+
+function clothesSortSelectHtml(selectId) {
+  const current = state.clothesSort;
+  const option = (value, label) => `<option value="${value}" ${current === value ? 'selected' : ''}>${label}</option>`;
+  return `
+    <label for="${selectId}">並び替え</label>
+    <select id="${selectId}">
+      ${option('default', '登録順')}
+      ${option('generated', '生成回数が多い順')}
+      ${option('generated-asc', '生成回数が少ない順')}
+      ${option('random', 'ランダム順')}
+    </select>
+    <button type="button" class="clothes-reshuffle" data-clothes-reshuffle ${current === 'random' ? '' : 'hidden'}>シャッフル</button>`;
+}
+
+function clothesGeneratedCountLabel(dress) {
+  const CS = window.ClothesSort;
+  if (!CS) return '';
+  return CS.generatedCountLabel(CS.generatedCount(dress, state.catalog.characters));
+}
+
+function bindClothesSortControls() {
+  const select = app.querySelector('#dress-sort, #clothes-sort');
+  select?.addEventListener('change', (event) => {
+    const next = event.currentTarget.value;
+    state.clothesSort = window.ClothesSort?.SORTS.includes(next) ? next : 'default';
+    if (state.clothesSort === 'random') {
+      state.clothesRandomIds = window.ClothesSort.shuffleIds(state.catalog.clothes);
+    }
+    window.ClothesSort?.saveSort(localStorage, state.clothesSort);
+    if (state.page === 'clothes') renderClothesPage();
+    else renderCharacterView();
+  });
+  app.querySelector('[data-clothes-reshuffle]')?.addEventListener('click', () => {
+    state.clothesRandomIds = window.ClothesSort
+      ? window.ClothesSort.shuffleIds(state.catalog.clothes)
+      : [];
+    if (state.page === 'clothes') renderClothesPage();
+    else renderCharacterView();
+  });
 }
 
 function generatedDressesInScope(char, scopedDresses) {
@@ -975,22 +1036,28 @@ function renderPageNav(active) {
 function renderClothesPage() {
   app.className = 'catalog-page clothes-page';
   const clothesFolders = groupedCatalogItems(state.catalog.clothes, state.catalog.groups.clothes);
-  const visibleClothes = clothesFolders.find(([group]) => group === state.catalogFolders.clothes)?.[1] || [];
+  const visibleClothes = state.catalogFolders.clothes === null
+    ? []
+    : sortVisibleClothes(clothesFolders.find(([group]) => group === state.catalogFolders.clothes)?.[1] || []);
   const cards = visibleClothes.map((d) => `
-    <div class="card small"><img src="${esc(thumbUrl(d.url))}" alt="${esc(d.name)}" loading="lazy" /><div class="meta"><strong>${esc(d.name)}</strong></div></div>`).join('');
+    <div class="card small"><img src="${esc(thumbUrl(d.url))}" alt="${esc(d.name)}" loading="lazy" /><div class="meta"><strong>${esc(d.name)}</strong><span class="generated-count">${esc(clothesGeneratedCountLabel(d))}</span></div></div>`).join('');
+  const showList = state.catalogFolders.clothes !== null;
   app.innerHTML = `
     ${renderPageNav('clothes')}
     <h2>登録済みの服を一覧表示</h2>
     ${state.catalog.clothes.length ? `
       ${renderFolderPicker(clothesFolders, state.catalogFolders.clothes, 'clothes')}
-      ${state.catalogFolders.clothes === null
+      ${!showList
         ? '<p class="empty">フォルダを選ぶと中身が表示されます。</p>'
-        : `<div class="grid small">${cards || '<p class="empty">このフォルダに服はありません。</p>'}</div>`}`
+        : visibleClothes.length || (clothesFolders.find(([group]) => group === state.catalogFolders.clothes)?.[1] || []).length
+          ? `<div class="clothes-list-toolbar">${clothesSortSelectHtml('clothes-sort')}</div><div class="grid small">${cards || '<p class="empty">このフォルダに服はありません。</p>'}</div>`
+          : '<p class="empty">このフォルダに服はありません。</p>'}`
       : '<p class="empty">store/clothes/ に服の画像を追加してください。</p>'}`;
 
   app.querySelectorAll('.catalog-folder').forEach((button) => {
     button.addEventListener('click', selectCatalogFolder);
   });
+  bindClothesSortControls();
 }
 
 function renderCatalogEditorPage(type) {
@@ -1362,6 +1429,7 @@ function renderCharacterView() {
           <div class="meta">
             ${groupTag}
             <span class="badge ${done ? 'done' : 'todo'}">${done ? '生成済み' : '未生成'}</span>
+            <span class="generated-count">${esc(clothesGeneratedCountLabel(d))}</span>
           </div>
         </button>`;
       }).join('')}</div>`
@@ -1404,6 +1472,7 @@ function renderCharacterView() {
             <option value="generated" ${state.dressFilter === 'generated' ? 'selected' : ''}>生成済みだけ</option>
             <option value="ungenerated" ${state.dressFilter === 'ungenerated' ? 'selected' : ''}>未生成だけ</option>
           </select>
+          ${clothesSortSelectHtml('dress-sort')}
           <span class="dress-filter-count">表示 ${visibleDresses.length}件 / ${scopeLabel} ${scopedDresses.length}件（生成済み ${scopedGeneratedCount}件）</span>
         </div>
         ${dressFilter.auto ? `<p class="hint dress-filter-auto" role="status">自動: ${esc(dressFilter.reason)} → ${DRESS_FILTER_LABELS[dressFilter.filter]}（${visibleDresses.length}件）</p>` : ''}
@@ -1660,6 +1729,7 @@ function renderCharacterView() {
     localStorage.setItem('kisekae3-dress-filter', state.dressFilter);
     renderCharacterView();
   });
+  bindClothesSortControls();
   app.querySelectorAll('.catalog-folder[data-folder-view="dress"]').forEach((button) => {
     button.addEventListener('click', selectCatalogFolder);
   });
