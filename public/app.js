@@ -175,6 +175,10 @@ function findCharacter(id) {
   return state.catalog.characters.find((c) => c.id === id);
 }
 
+function thumbUrl(url) {
+  return window.CharacterSlideshow ? window.CharacterSlideshow.listDisplayUrl(url) : url;
+}
+
 function generatedCount(char) {
   return Object.values(char.generated).filter((versions) => versions.length > 0).length;
 }
@@ -973,7 +977,7 @@ function renderClothesPage() {
   const clothesFolders = groupedCatalogItems(state.catalog.clothes, state.catalog.groups.clothes);
   const visibleClothes = clothesFolders.find(([group]) => group === state.catalogFolders.clothes)?.[1] || [];
   const cards = visibleClothes.map((d) => `
-    <div class="card small"><img src="${d.url}" alt="${esc(d.name)}" loading="lazy" /><div class="meta"><strong>${esc(d.name)}</strong></div></div>`).join('');
+    <div class="card small"><img src="${esc(thumbUrl(d.url))}" alt="${esc(d.name)}" loading="lazy" /><div class="meta"><strong>${esc(d.name)}</strong></div></div>`).join('');
   app.innerHTML = `
     ${renderPageNav('clothes')}
     <h2>登録済みの服を一覧表示</h2>
@@ -1157,7 +1161,7 @@ function renderCatalogOrganizer(type, items, declaredGroups) {
                   <button class="catalog-drag-handle" type="button" draggable="true" aria-label="${esc(item.name)}をドラッグして移動">⠿</button>
                   <button class="catalog-thumbnail-select" type="button"
                     aria-label="${esc(item.name)}を選択" aria-pressed="${state.selectedCatalogItems[type].has(item.id)}">
-                    <img class="catalog-edit-thumbnail" src="${item.iconUrl || item.url}" alt="" loading="lazy" />
+                    <img class="catalog-edit-thumbnail" src="${esc(thumbUrl(item.iconUrl || item.url))}" alt="" loading="lazy" />
                   </button>
                   <div class="catalog-item-details">
                     <span class="catalog-id">${typeName} · ${esc(item.id)}${type === 'clothes' && item.variantOf ? ' · バリエーション' : ''}</span>
@@ -1354,7 +1358,7 @@ function renderCharacterView() {
         const groupTag = state.dressFolderAll ? `<span class="dress-group-tag">${esc(d.group || '未分類')}</span>` : '';
         return `
         <button class="card small dress ${d.id === sel ? 'selected' : ''}" data-dress="${esc(d.id)}" aria-label="${esc(d.name)}">
-          <img src="${d.url}" alt="" loading="lazy" />
+          <img src="${esc(thumbUrl(d.url))}" alt="" loading="lazy" />
           <div class="meta">
             ${groupTag}
             <span class="badge ${done ? 'done' : 'todo'}">${done ? '生成済み' : '未生成'}</span>
@@ -1416,7 +1420,7 @@ function renderCharacterView() {
           <div class="dress-variant-grid">${selectedOutfit.variants.map((variant) => `
             <label class="dress-variant ${selectedVariantId === variant.id ? 'selected' : ''}">
               <input type="radio" name="dress-variant" value="${esc(variant.id)}" ${selectedVariantId === variant.id ? 'checked' : ''} />
-              <img src="${variant.url}" alt="" loading="lazy" />
+              <img src="${esc(thumbUrl(variant.url))}" alt="" loading="lazy" />
               <span>${esc(variant.name)}</span>
             </label>`).join('')}</div>
           <p class="hint">着せ替え上は同じ服として扱い、画像は生成・再生成時にだけ使われます。</p>
@@ -1431,7 +1435,7 @@ function renderCharacterView() {
           ${generatedTotal ? `<div class="generated-image-grid">
             ${versions.map((version, index) => `
               <article class="generated-image-card ${version.primary ? 'primary' : ''}">
-                <img src="${version.url}" alt="${esc(selectedDressName)} ${esc(versionLabel(version, index))}" loading="lazy" />
+                <img src="${esc(thumbUrl(version.url))}" alt="${esc(selectedDressName)} ${esc(versionLabel(version, index))}" loading="lazy" />
                 <div class="generated-image-meta">
                   ${version.primary ? '<span class="primary-badge">第一選択</span>' : ''}
                   <span>${esc(versionLabel(version, index))}</span>

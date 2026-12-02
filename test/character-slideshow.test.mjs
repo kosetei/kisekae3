@@ -30,18 +30,20 @@ const urlsOf = (value) => Array.from(Slideshow.imageUrlsForCharacter(value));
 
 test('キャラの画像 URL を重複なく集める', () => {
   assert.deepEqual(urlsOf(character), [
-    '/store/characters/chara1.png',
-    '/store/generated/chara1/d1.png',
-    '/store/generated/chara1/d1__v2.png',
-    '/store/generated/chara1/d2.png',
+    '/thumb/characters/chara1.png',
+    '/thumb/generated/chara1/d1.png',
+    '/thumb/generated/chara1/d1__v2.png',
+    '/thumb/generated/chara1/d2.png',
   ]);
   assert.deepEqual(urlsOf({ id: 'empty' }), []);
   assert.deepEqual(urlsOf(null), []);
   assert.deepEqual(urlsOf({
     iconUrl: '/store/characters/chara1.png',
     generated: { d1: [{ url: '/store/characters/chara1.png' }] },
-  }), ['/store/characters/chara1.png']);
-  assert.equal(Slideshow.listDisplayUrl('/store/generated/chara1/d1.png'), '/store/generated/chara1/d1.png');
+  }), ['/thumb/characters/chara1.png']);
+  assert.equal(Slideshow.listDisplayUrl('/store/generated/chara1/d1.png'), '/thumb/generated/chara1/d1.png');
+  assert.equal(Slideshow.listDisplayUrl('/store/characters/chara1.png'), '/thumb/characters/chara1.png');
+  assert.equal(Slideshow.listDisplayUrl('https://example.test/x.png'), 'https://example.test/x.png');
 });
 
 test('次の画像は今と違うものを選ぶ', () => {
