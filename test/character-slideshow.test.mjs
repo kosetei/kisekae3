@@ -6,11 +6,12 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const source = fs.readFileSync(path.join(root, 'public/character-slideshow.js'), 'utf8');
-const context = { Map, Set, Promise, Math, Date, setTimeout, clearTimeout, globalThis: {} };
+const context = { Map, Set, Promise, Math, Date, setTimeout, clearTimeout, URL, globalThis: {} };
 context.globalThis = context;
 vm.createContext(context);
-vm.runInContext(source, context);
+for (const file of ['public/image-switch.js', 'public/character-slideshow.js']) {
+  vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context);
+}
 const Slideshow = context.CharacterSlideshow;
 
 const character = {
@@ -55,6 +56,16 @@ test('次の画像は今と違うものを選ぶ', () => {
   assert.equal(Slideshow.pickNextUrl([], 'x'), null);
   // 今の URL が一覧になくても、どれかを返す
   assert.equal(Slideshow.pickNextUrl(['a', 'b'], 'missing', () => 0), 'a');
+  // 今の src に ?v= が無くても（または絶対 URL でも）、同じファイルは選ばない
+  const versioned = [
+    '/thumb/characters/chara1.png?v=11f0-ff',
+    '/thumb/generated/chara1/d1.png?v=22ab-10',
+  ];
+  assert.equal(Slideshow.pickNextUrl(versioned, '/thumb/characters/chara1.png', () => 0), versioned[1]);
+  assert.equal(
+    Slideshow.pickNextUrl(versioned, 'http://example.test/thumb/characters/chara1.png?v=old', () => 0),
+    versioned[1],
+  );
 });
 
 test('クールダウン中のカードは選ばない', () => {

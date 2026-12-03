@@ -50,6 +50,7 @@ const requestContext = new AsyncLocalStorage();
 const gzipCache = createGzipCache();
 const PUBLIC_ASSET_PATHS = [
   '/style.css',
+  '/image-switch.js',
   '/outfit-swipe.js',
   '/character-slideshow.js',
   '/clothes-sort.js',
