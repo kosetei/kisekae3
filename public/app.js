@@ -71,7 +71,10 @@ function queueImage(url, opts = {}) {
   return imageQueue.request(url, opts);
 }
 if (imageQueue) {
-  networkConnection()?.addEventListener?.('change', () => imageQueue.refresh());
+  networkConnection()?.addEventListener?.('change', () => {
+    imageQueue.refresh();
+    refreshQueuedImageObserver();
+  });
   if (window.PerformanceObserver) {
     try {
       const throughputObserver = new PerformanceObserver((list) => {
@@ -80,9 +83,14 @@ if (imageQueue) {
           const added = imageThroughput?.addSample({
             bytes: entry.transferSize || entry.encodedBodySize,
             durationMs: entry.responseEnd - entry.responseStart,
+            startMs: entry.responseStart,
+            endMs: entry.responseEnd,
           });
           // 回線が速くなったときは待っている画像のダウンロードを始める
-          if (added) imageQueue.refresh();
+          if (added) {
+            imageQueue.refresh();
+            refreshQueuedImageObserver();
+          }
         }
       });
       throughputObserver.observe({ type: 'resource', buffered: true });
@@ -610,11 +618,14 @@ function characterCardHtml(c) {
 }
 
 let queuedImageObserver = null;
+let queuedImageObserverMargin = -1;
+const queuedImageTargets = new Set(); // 観測中の画像。先読み幅の変更に備えて覚えておく
 
 function queueCardImage(img, priority = 'soon') {
   const url = img.dataset.src;
   if (!url) return;
   delete img.dataset.src;
+  queuedImageTargets.delete(img);
   img.dataset.qtries = String(Number(img.dataset.qtries || 0) + 1);
   queueImage(url, { priority, tag: 'card', img }).then((ok) => {
     if (ok) return;
@@ -638,6 +649,8 @@ function queueLookaheadPx() {
 function resetQueuedImageObserver() {
   queuedImageObserver?.disconnect();
   queuedImageObserver = null;
+  queuedImageObserverMargin = -1;
+  queuedImageTargets.clear();
 }
 
 // 一覧のサムネイルは画面に近くなくなった順に、上から、枠数の分だけ並列でダウンロードする
@@ -649,16 +662,29 @@ function observeQueuedCardImages(images, { immediate = false, priority = 'soon' 
       continue;
     }
     if (!queuedImageObserver) {
+      queuedImageObserverMargin = queueLookaheadPx();
       queuedImageObserver = new IntersectionObserver((entries) => {
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
           queuedImageObserver.unobserve(entry.target);
+          queuedImageTargets.delete(entry.target);
           queueCardImage(entry.target);
         }
-      }, { rootMargin: `${queueLookaheadPx()}px 0px` });
+      }, { rootMargin: `${queuedImageObserverMargin}px 0px` });
     }
+    queuedImageTargets.add(img);
     queuedImageObserver.observe(img);
   }
+}
+
+// 回線速度の変化で先読み幅が変わったら観測を作り直し、まだダウンロードされていない画像を観測し直す
+function refreshQueuedImageObserver() {
+  if (!queuedImageObserver) return;
+  const margin = queueLookaheadPx();
+  if (margin === queuedImageObserverMargin) return;
+  const targets = [...queuedImageTargets].filter((img) => img.isConnected && img.dataset.src);
+  resetQueuedImageObserver();
+  observeQueuedCardImages(targets);
 }
 
 // 並び替え・画像表示・フォルダを変えたときだけ呼ぶ。1 batch に戻して先頭から描き直す
@@ -2021,7 +2047,8 @@ function transitionStageImage(src, alt, options = {}) {
   const request = ++state.stageImageRequest;
   if (imageQueue) {
     imageQueue.cancelPending({ tag: 'stage' });
-    // 途中だった前の遷移と、HTML埋め込みメイン画像の枠を離す（完了扱いにはしない）
+    // 途中だった前の遷移と、HTML埋め込みメイン画像の枠を離す（完了扱いにはしない。
+    // ブラウザーで始まったダウンロード自体は止められないので、その分回線を使うのは許容）
     imageQueue.settleActive(state.stageTransitionSrc, false);
     imageQueue.settleActive(state.stageDisplayedSrc, false);
   }

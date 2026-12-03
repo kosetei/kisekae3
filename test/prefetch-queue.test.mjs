@@ -318,3 +318,43 @@ test('settleActive は ダウンロード中の枠を離し、完了扱いには
   assert.equal(queue.isCompleted('/thumb/a.png'), false);
   factory.started[1].fireLoad();
 });
+
+test('並列ダウンロードのサンプルは重複数で補正して回線容量を推定する', () => {
+  const estimator = Queue.createThroughputEstimator();
+  estimator.addSample({ bytes: 150000, durationMs: 1000, startMs: 0, endMs: 1000 });
+  assert.equal(estimator.concurrency(), 1); // 単独の実測 150KB/s では 1 枠
+  estimator.addSample({ bytes: 150000, durationMs: 1000, startMs: 100, endMs: 1100 });
+  assert.equal(estimator.bytesPerSecond(), 300000); // 2 枚並列の実測は合計 300KB/s として見る
+  assert.equal(estimator.concurrency(), 2);
+  // 重複しないダウンロードは補正されない
+  estimator.addSample({ bytes: 150000, durationMs: 1000, startMs: 3000, endMs: 4000 });
+  assert.equal(estimator.bytesPerSecond(), 150000); // [150000, 300000, 150000] の中央値
+});
+
+test('待機中のマージ要求はダウンロード開始時にすべての画像へ src を代入する', async () => {
+  const { queue, factory } = createQueue(1);
+  queue.request('/thumb/busy.png'); // 1 枠を埋めて次の要求を待機させる
+  const cardImg = {};
+  const slideshowImg = {};
+  const card = queue.request('/thumb/a.png', { img: cardImg, tag: 'card' });
+  const slideshow = queue.request('/thumb/a.png', { img: slideshowImg, tag: 'slideshow' });
+  assert.equal(cardImg.src, undefined); // まだ待機中
+  factory.started[0].fireLoad();
+  assert.equal(cardImg.src, '/thumb/a.png');
+  assert.equal(slideshowImg.src, '/thumb/a.png'); // マージされた側の画像も取り残さない
+  cardImg.onload(); // 監視している画像の load を伝える
+  assert.equal(await card, true);
+  assert.equal(await slideshow, true);
+  assert.equal(factory.started.length, 1); // ダウンロードは 1 回だけ
+});
+
+test('マージされた待機要求はどちらのタグでも取り消せる', () => {
+  const { queue, factory } = createQueue(1);
+  queue.request('/thumb/busy.png');
+  queue.request('/thumb/a.png', { tag: 'card' });
+  queue.request('/thumb/a.png', { tag: 'slideshow' });
+  assert.equal(queue.stats().queued, 1); // 同じ URL は 1 件の待機にまとまる
+  assert.equal(queue.cancelPending({ tag: 'slideshow' }), 1);
+  assert.equal(queue.stats().queued, 0);
+  factory.started[0].fireLoad();
+});

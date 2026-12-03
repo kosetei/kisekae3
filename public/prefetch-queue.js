@@ -19,7 +19,7 @@
     '4g': 4,
   };
 
-  // 実測スループット (bytes/s) → 並列数。サムネイル生成待ちの時間も含めて体感に合わせて決める
+  // 推定回線容量 (bytes/s) → 並列数。サムネイル生成待ちの時間も含めて体感に合わせて決める
   const THROUGHPUT_BANDS = [
     { minBytesPerSecond: 1000000, concurrency: 4 },
     { minBytesPerSecond: 250000, concurrency: 2 },
@@ -57,18 +57,40 @@
     return 1;
   }
 
-  // ダウンロードサンプル（バイト数と時間）から推定スループットを作る。個別の乱高下に左右されない中央値
+  // ダウンロードサンプル（バイト数と時間）から回線容量を推定する。個別の乱高下に左右されない中央値
+  // 並列ダウンロード中は 1 枚の実測が回線を共有して低くなるため、startMs/endMs を渡すと
+  // 重複したダウンロード数で補正して 1 枚あたりではなく回線容量の推定にする
   function createThroughputEstimator(options = {}) {
     const raw = Number(options.maxSamples);
     const maxSamples = Number.isFinite(raw) && raw > 0 ? Math.min(50, Math.floor(raw)) : 8;
+    const overlapWindowMs = Number(options.overlapWindowMs) > 0 ? Number(options.overlapWindowMs) : 10000;
+    const maxOverlap = 8;
     const samples = [];
+    const intervals = []; // 直近のダウンロード区間。重複数の数えに使う
     return {
-      addSample({ bytes, durationMs } = {}) {
+      addSample({ bytes, durationMs, startMs, endMs } = {}) {
         const size = Number(bytes);
-        const ms = Number(durationMs);
+        const start = Number(startMs);
+        const end = Number(endMs);
+        const timed = Number.isFinite(start) && Number.isFinite(end) && end > start;
+        const ms = timed ? end - start : Number(durationMs);
         if (!Number.isFinite(size) || size <= 0 || !Number.isFinite(ms) || ms <= 0) return false;
-        samples.push(size / (ms / 1000));
+        let overlap = 1;
+        if (timed) {
+          for (const span of intervals) {
+            if (span.start < end && span.end > start) overlap += 1;
+          }
+          overlap = Math.min(overlap, maxOverlap);
+        }
+        samples.push((size / (ms / 1000)) * overlap);
         if (samples.length > maxSamples) samples.shift();
+        if (timed) {
+          intervals.push({ start, end });
+          for (let i = intervals.length - 1; i >= 0; i -= 1) {
+            if (intervals[i].end < start - overlapWindowMs) intervals.splice(i, 1);
+          }
+          while (intervals.length > maxOverlap * 8) intervals.shift();
+        }
         return true;
       },
       bytesPerSecond() {
@@ -93,6 +115,8 @@
     const clearSchedule = options.clearSchedule || ((id) => clearTimeout(id));
     // 監視を外した track がそのまま放置されないための安全タイムアウト
     const trackTimeoutMs = Number(options.trackTimeoutMs) > 0 ? Number(options.trackTimeoutMs) : 10000;
+    // 非常に長いダウンロードの打ち切り。ブラウザー側のダウンロードは止められないので
+    // 枠が空いて同じ画像をもう一度走り得るが、詰まり回避を優先する
     const activeTimeoutMs = Number(options.activeTimeoutMs) > 0 ? Number(options.activeTimeoutMs) : 60000;
     const prefetchMinConcurrency = Number(options.prefetchMinConcurrency) > 0
       ? Number(options.prefetchMinConcurrency)
@@ -183,9 +207,10 @@
 
     function start(entry) {
       entry.timer = schedule(() => settle(entry, false), activeTimeoutMs);
-      if (entry.img) {
-        entry.img.src = entry.url;
-        watchImage(entry, entry.img);
+      if (entry.imgs.length) {
+        // マージされた要求の画像すべてに src を代入する（最初の 1 枚だけ代入して他が空白のままにならないようにする）
+        for (const img of entry.imgs) img.src = entry.url;
+        watchImage(entry, entry.imgs[0]);
       } else if (createImage) {
         const image = createImage();
         watchImage(entry, image);
@@ -199,7 +224,7 @@
 
     // すでにダウンロード済みの画像は src を代入するだけでよい（ネットワークは走らない）
     function grantImmediately(entry) {
-      if (entry.img) entry.img.src = entry.url;
+      for (const img of entry.imgs) img.src = entry.url;
       if (entry.onStart) entry.onStart();
       entry.resolve(true);
     }
@@ -220,8 +245,8 @@
         url,
         key,
         priority,
-        tag: opts.tag ?? null,
-        img: opts.img || null,
+        tags: opts.tag != null ? [opts.tag] : [],
+        imgs: opts.img ? [opts.img] : [],
         onStart: typeof opts.onStart === 'function' ? opts.onStart : null,
         timer: null,
       };
@@ -234,8 +259,8 @@
       const running = active.get(key);
       if (running) {
         // 同じ URL がダウンロード中。src を代入するだけ（重複要求の抑制はブラウザー任せ）
-        if (entry.img) {
-          entry.img.src = entry.url;
+        if (entry.imgs.length) {
+          for (const img of entry.imgs) img.src = entry.url;
           if (entry.onStart) entry.onStart();
         }
         return running.promise;
@@ -250,8 +275,9 @@
           pending.priority = priority;
           queues[priority].push(pending);
         }
-        if (entry.img && !pending.img) pending.img = entry.img;
-        if (entry.tag != null) pending.tag = entry.tag;
+        // 同じ URL の待機要求は 1 枚のダウンロードにまとめる。関わる画像・タグはすべて覚える
+        for (const img of entry.imgs) if (!pending.imgs.includes(img)) pending.imgs.push(img);
+        for (const tag of entry.tags) if (!pending.tags.includes(tag)) pending.tags.push(tag);
         pump();
         return pending.promise;
       }
@@ -276,8 +302,8 @@
         url,
         key,
         priority: PRIORITY.now,
-        tag: opts.tag ?? null,
-        img: null,
+        tags: opts.tag != null ? [opts.tag] : [],
+        imgs: [],
         onStart: null,
         timer: null,
       };
@@ -291,6 +317,8 @@
       };
     }
 
+    // ダウンロード中の枠を離す。ブラウザーで始まったダウンロード自体は確実には止められないので、
+    // その分回線を使うことは許容する（枠の解放が目的）
     function settleActive(url, ok) {
       const entry = active.get(keyOf(url));
       if (entry) settle(entry, Boolean(ok));
@@ -303,7 +331,7 @@
       for (const queue of queues) {
         for (let i = queue.length - 1; i >= 0; i -= 1) {
           const entry = queue[i];
-          if (wantTag != null && entry.tag !== wantTag) continue;
+          if (wantTag != null && !entry.tags.includes(wantTag)) continue;
           if (wantPriority != null && entry.priority !== wantPriority) continue;
           queue.splice(i, 1);
           removed += 1;
