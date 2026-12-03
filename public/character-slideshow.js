@@ -40,9 +40,16 @@
     return urls;
   }
 
+  function urlsAreSame(a, b) {
+    if (root.ImageSwitch && typeof root.ImageSwitch.sameResourceUrl === 'function') {
+      return root.ImageSwitch.sameResourceUrl(a, b);
+    }
+    return a === b;
+  }
+
   function pickNextUrl(urls, currentUrl, random) {
     if (!Array.isArray(urls) || urls.length < 2) return null;
-    const others = urls.filter((url) => url !== currentUrl);
+    const others = urls.filter((url) => !urlsAreSame(url, currentUrl));
     const pool = others.length ? others : urls;
     const index = Math.floor((typeof random === 'function' ? random() : Math.random()) * pool.length);
     return pool[index] || null;

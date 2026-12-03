@@ -146,6 +146,7 @@ test('HTML/JS/CSS/JSON は gzip され、Vary: Accept-Encoding が付く', async
       const html = body.toString('utf8');
       assert.match(html, /src="\/app\.js\?v=[^"]+"/);
       assert.match(html, /href="\/style\.css\?v=[^"]+"/);
+      assert.match(html, /src="\/image-switch\.js\?v=[^"]+"\s+defer/);
       assert.match(html, /src="\/outfit-swipe\.js\?v=[^"]+"\s+defer/);
       assert.match(html, /src="\/character-slideshow\.js\?v=[^"]+"\s+defer/);
       assert.match(html, /src="\/clothes-sort\.js\?v=[^"]+"\s+defer/);

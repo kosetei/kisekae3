@@ -780,7 +780,12 @@ function fadeCharacterCardImage(card, nextUrl) {
       return;
     }
     const current = [...media.querySelectorAll('img')].find((img) => !img.classList.contains('slideshow-incoming'));
-    if (!current || current.getAttribute('src') === nextUrl) {
+    if (!current) {
+      resolve();
+      return;
+    }
+    const currentSrc = current.getAttribute('src') || '';
+    if (window.ImageSwitch ? window.ImageSwitch.sameResourceUrl(currentSrc, nextUrl) : currentSrc === nextUrl) {
       resolve();
       return;
     }
@@ -826,11 +831,15 @@ function fadeCharacterCardImage(card, nextUrl) {
       const fadeMs = window.CharacterSlideshow?.FADE_MS || 1500;
       setTimeout(finish, fadeMs + 300);
     };
-    next.addEventListener('load', reveal, { once: true });
-    next.addEventListener('error', () => settle(false), { once: true });
     media.appendChild(next);
     next.src = nextUrl;
-    if (next.complete && next.naturalWidth) reveal();
+    if (window.ImageSwitch) {
+      window.ImageSwitch.whenImageReady(next, reveal, () => settle(false));
+    } else {
+      next.addEventListener('load', reveal, { once: true });
+      next.addEventListener('error', () => settle(false), { once: true });
+      if (next.complete && next.naturalWidth) reveal();
+    }
   });
 }
 
@@ -1684,10 +1693,11 @@ function renderCharacterView() {
 
   const browseTransitionMs = state.stageTransitionMs;
   state.stageTransitionMs = null;
-  if (displaySrc && displaySrc !== stageSrc) {
+  const sameStageUrl = (a, b) => (window.ImageSwitch ? window.ImageSwitch.sameResourceUrl(a, b) : a === b);
+  if (displaySrc && !sameStageUrl(displaySrc, stageSrc)) {
     const options = browseTransitionMs != null ? { durationMs: browseTransitionMs } : {};
     transitionStageImage(displaySrc, `${char.name}${sel ? ` — ${selectedDressName}` : ''}`, options);
-  } else if (state.stageTransitionSrc && state.stageTransitionSrc !== displaySrc) {
+  } else if (state.stageTransitionSrc && !sameStageUrl(state.stageTransitionSrc, displaySrc)) {
     state.stageImageRequest += 1;
     state.stageTransitionSrc = null;
     document.querySelectorAll('#stage img.stage-image-overlay').forEach((image) => image.remove());
@@ -1861,13 +1871,16 @@ async function renameCatalogGroup(event) {
 // ---------------------------------------------------------------------------
 
 function transitionStageImage(src, alt, options = {}) {
-  if (state.stageTransitionSrc === src) return;
+  const sameUrl = (a, b) => (window.ImageSwitch ? window.ImageSwitch.sameResourceUrl(a, b) : a === b);
+  if (sameUrl(state.stageTransitionSrc, src)) return;
   const request = ++state.stageImageRequest;
   state.stageTransitionSrc = src;
   document.querySelectorAll('#stage img.stage-image-overlay').forEach((image) => image.remove());
   const preload = new Image();
-  preload.onload = () => {
-    if (request !== state.stageImageRequest) return;
+  let overlayStarted = false;
+  const startOverlay = () => {
+    if (overlayStarted || request !== state.stageImageRequest) return;
+    overlayStarted = true;
     const stage = document.getElementById('stage');
     if (!stage) return;
 
@@ -1880,7 +1893,7 @@ function transitionStageImage(src, alt, options = {}) {
     const durationMs = reduceMotion ? 0 : (options.durationMs ?? 1000);
     next.style.transitionDuration = `${durationMs}ms`;
     const finishTransition = () => {
-      if (request !== state.stageImageRequest || state.stageTransitionSrc !== src) return;
+      if (request !== state.stageImageRequest || !sameUrl(state.stageTransitionSrc, src)) return;
       stage.querySelectorAll('img').forEach((image) => {
         if (image !== next && !image.closest('.stage-outfit-nav')) image.remove();
       });
@@ -1901,13 +1914,20 @@ function transitionStageImage(src, alt, options = {}) {
     });
     window.setTimeout(finishTransition, durationMs + 100);
   };
-  preload.onerror = () => {
+  const failOverlay = () => {
     if (request === state.stageImageRequest) {
       state.stageTransitionSrc = null;
       setStatus('画像を読み込めませんでした');
     }
   };
   preload.src = src;
+  if (window.ImageSwitch) {
+    window.ImageSwitch.whenImageReady(preload, startOverlay, failOverlay);
+  } else {
+    preload.onload = startOverlay;
+    preload.onerror = failOverlay;
+    if (preload.complete && preload.naturalWidth) startOverlay();
+  }
 }
 
 
