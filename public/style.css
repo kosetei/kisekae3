@@ -506,6 +506,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   transition: opacity 1s ease;
 }
 .stage-image img.stage-image-overlay.stage-image-visible { opacity: 1; }
+.stage-image img.stage-image-overlay.stage-image-progressive {
+  opacity: 1;
+  transition: none;
+}
 .stage-caption { margin: 6px 8px; }
 .dresses { display: flex; min-width: 0; flex-direction: column; }
 /* 縦画面（既定）: 画像の直後に服の選択肢を置き、表示条件欄はフォルダの下に回す */

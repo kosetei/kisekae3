@@ -1406,10 +1406,9 @@ function renderCharacterView() {
   const selUrl = selected?.url || null;
   const displaySrc = selUrl || char.iconUrl;
   if (state.stageCharacter !== char.id) {
-    state.stageImageRequest += 1;
+    abortStageImageTransition();
     state.stageCharacter = char.id;
     state.stageDisplayedSrc = char.iconUrl;
-    state.stageTransitionSrc = null;
   }
   const missing = state.catalog.clothes.filter((d) => !generatedVersions(char, d.id).length);
   const { dressFolders, scopedDresses } = scopedDressesForCharacter();
@@ -1698,9 +1697,7 @@ function renderCharacterView() {
     const options = browseTransitionMs != null ? { durationMs: browseTransitionMs } : {};
     transitionStageImage(displaySrc, `${char.name}${sel ? ` — ${selectedDressName}` : ''}`, options);
   } else if (state.stageTransitionSrc && !sameStageUrl(state.stageTransitionSrc, displaySrc)) {
-    state.stageImageRequest += 1;
-    state.stageTransitionSrc = null;
-    document.querySelectorAll('#stage img.stage-image-overlay').forEach((image) => image.remove());
+    abortStageImageTransition();
   }
 
   const advancedSettings = app.querySelector('.advanced-settings');
@@ -1870,63 +1867,122 @@ async function renameCatalogGroup(event) {
 // actions
 // ---------------------------------------------------------------------------
 
+let stageSwitchPlan = null;
+
+function abortStageImageTransition() {
+  if (stageSwitchPlan) {
+    stageSwitchPlan.cancel();
+    stageSwitchPlan = null;
+  }
+  state.stageImageRequest += 1;
+  state.stageTransitionSrc = null;
+  document.querySelectorAll('#stage img.stage-image-overlay').forEach((image) => image.remove());
+}
+
 function transitionStageImage(src, alt, options = {}) {
   const sameUrl = (a, b) => (window.ImageSwitch ? window.ImageSwitch.sameResourceUrl(a, b) : a === b);
   if (sameUrl(state.stageTransitionSrc, src)) return;
+  if (stageSwitchPlan) {
+    stageSwitchPlan.cancel();
+    stageSwitchPlan = null;
+  }
   const request = ++state.stageImageRequest;
   state.stageTransitionSrc = src;
   document.querySelectorAll('#stage img.stage-image-overlay').forEach((image) => image.remove());
-  const preload = new Image();
-  let overlayStarted = false;
-  const startOverlay = () => {
-    if (overlayStarted || request !== state.stageImageRequest) return;
-    overlayStarted = true;
-    const stage = document.getElementById('stage');
-    if (!stage) return;
 
-    const next = document.createElement('img');
-    next.src = src;
-    next.alt = alt;
-    next.draggable = false;
-    next.className = 'stage-image-overlay';
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const durationMs = reduceMotion ? 0 : (options.durationMs ?? 1000);
-    next.style.transitionDuration = `${durationMs}ms`;
-    const finishTransition = () => {
-      if (request !== state.stageImageRequest || !sameUrl(state.stageTransitionSrc, src)) return;
-      stage.querySelectorAll('img').forEach((image) => {
-        if (image !== next && !image.closest('.stage-outfit-nav')) image.remove();
-      });
-      next.classList.remove('stage-image-overlay');
-      next.style.transitionDuration = '';
-      state.stageDisplayedSrc = src;
-      state.stageTransitionSrc = null;
-    };
+  const stage = document.getElementById('stage');
+  if (!stage) {
+    state.stageTransitionSrc = null;
+    return;
+  }
+
+  const next = document.createElement('img');
+  next.alt = alt;
+  next.draggable = false;
+  next.className = 'stage-image-overlay';
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const durationMs = reduceMotion ? 0 : (options.durationMs ?? 1000);
+  next.style.transitionDuration = `${durationMs}ms`;
+  stage.append(next);
+
+  const isCurrent = () => request === state.stageImageRequest && sameUrl(state.stageTransitionSrc, src);
+
+  const finishTransition = () => {
+    if (!isCurrent()) return;
+    stage.querySelectorAll('img').forEach((image) => {
+      if (image !== next && !image.closest('.stage-outfit-nav')) image.remove();
+    });
+    next.classList.remove('stage-image-overlay', 'stage-image-visible', 'stage-image-progressive');
+    next.style.transitionDuration = '';
+    state.stageDisplayedSrc = src;
+    state.stageTransitionSrc = null;
+    stageSwitchPlan = null;
+  };
+
+  const startFade = () => {
+    if (!isCurrent() || !next.isConnected) return;
     next.addEventListener('transitionend', (event) => {
       if (event.propertyName === 'opacity') finishTransition();
     }, { once: true });
-    stage.append(next);
     requestAnimationFrame(() => {
-      if (request !== state.stageImageRequest) return;
+      if (!isCurrent()) return;
       requestAnimationFrame(() => {
-        if (request === state.stageImageRequest) next.classList.add('stage-image-visible');
+        if (isCurrent()) next.classList.add('stage-image-visible');
       });
     });
     window.setTimeout(finishTransition, durationMs + 100);
   };
-  const failOverlay = () => {
-    if (request === state.stageImageRequest) {
-      state.stageTransitionSrc = null;
-      setStatus('画像を読み込めませんでした');
-    }
+
+  const startProgressive = () => {
+    if (!isCurrent() || !next.isConnected) return;
+    next.style.transitionDuration = '0s';
+    next.classList.add('stage-image-progressive');
   };
-  preload.src = src;
-  if (window.ImageSwitch) {
-    window.ImageSwitch.whenImageReady(preload, startOverlay, failOverlay);
+
+  const failOverlay = () => {
+    if (request !== state.stageImageRequest) return;
+    next.remove();
+    state.stageTransitionSrc = null;
+    stageSwitchPlan = null;
+    setStatus('画像を読み込めませんでした');
+  };
+
+  const beginImageLoad = (onReady, onError) => {
+    next.src = src;
+    if (next.complete && next.naturalWidth) onReady();
+    else if (next.complete) onError();
+  };
+
+  if (window.ImageSwitch && window.ImageSwitch.createStageSwitchPlan) {
+    stageSwitchPlan = window.ImageSwitch.createStageSwitchPlan({
+      alreadyReady: false,
+      onFade: startFade,
+      onProgressive: startProgressive,
+      onLoadedWhileProgressive: finishTransition,
+      onError: failOverlay,
+    });
+    const onReady = () => { if (stageSwitchPlan) stageSwitchPlan.notifyReady(); };
+    const onError = () => { if (stageSwitchPlan) stageSwitchPlan.notifyError(); };
+    window.ImageSwitch.whenImageReady(next, onReady, onError);
+    beginImageLoad(onReady, onError);
   } else {
-    preload.onload = startOverlay;
-    preload.onerror = failOverlay;
-    if (preload.complete && preload.naturalWidth) startOverlay();
+    const waitMs = (window.ImageSwitch && window.ImageSwitch.STAGE_PROGRESSIVE_WAIT_MS) || 1000;
+    const timer = window.setTimeout(() => {
+      if (isCurrent()) startProgressive();
+    }, waitMs);
+    const ready = () => {
+      window.clearTimeout(timer);
+      if (!isCurrent()) return;
+      if (next.classList.contains('stage-image-progressive')) finishTransition();
+      else startFade();
+    };
+    const fail = () => {
+      window.clearTimeout(timer);
+      failOverlay();
+    };
+    next.onload = ready;
+    next.onerror = fail;
+    beginImageLoad(ready, fail);
   }
 }
 
