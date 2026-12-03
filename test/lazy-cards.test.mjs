@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
+import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -10,7 +11,7 @@ const context = { Math, Number, globalThis: {} };
 context.globalThis = context;
 vm.createContext(context);
 vm.runInContext(fs.readFileSync(path.join(root, 'public/lazy-cards.js'), 'utf8'), context);
-const { createLazyCardQueue, DEFAULT_CONCURRENCY } = context.LazyCards;
+const { createLazyCardQueue, DEFAULT_CONCURRENCY, whenCardImageSettled } = context.LazyCards;
 
 test('既定の並列数は 6', () => {
   assert.equal(DEFAULT_CONCURRENCY, 6);
@@ -86,4 +87,63 @@ test('load が無いときは待機のまま (何も始めない)', () => {
   const queue = createLazyCardQueue();
   queue.enqueue([1, 2]);
   assert.deepEqual({...queue.stats()}, { pending: 2, active: 0, concurrency: DEFAULT_CONCURRENCY });
+});
+
+function fakeImage({ complete, naturalWidth } = {}) {
+  const image = new EventEmitter();
+  image.complete = complete === true;
+  image.naturalWidth = naturalWidth || 0;
+  image.addEventListener = (event, handler) => image.on(event, handler);
+  return image;
+}
+
+test('キャッシュ済み（complete）なら load が来なくても done を一度だけ呼ぶ', () => {
+  const cached = fakeImage({ complete: true, naturalWidth: 120 });
+  let calls = 0;
+  whenCardImageSettled(cached, () => { calls += 1; });
+  assert.equal(calls, 1);
+  cached.emit('load');
+  assert.equal(calls, 1);
+});
+
+test('キャッシュ済みで壊れていても（complete かつ幅 0）done を一度だけ呼ぶ', () => {
+  const broken = fakeImage({ complete: true, naturalWidth: 0 });
+  let calls = 0;
+  whenCardImageSettled(broken, () => { calls += 1; });
+  assert.equal(calls, 1);
+  broken.emit('error');
+  assert.equal(calls, 1);
+});
+
+test('未完了なら load または error で done を一度だけ呼ぶ', () => {
+  const pending = fakeImage({ complete: false });
+  let calls = 0;
+  whenCardImageSettled(pending, () => { calls += 1; });
+  assert.equal(calls, 0);
+  pending.emit('load');
+  pending.emit('load');
+  assert.equal(calls, 1);
+
+  const failing = fakeImage({ complete: false });
+  whenCardImageSettled(failing, () => { calls += 1; });
+  failing.emit('error');
+  failing.emit('error');
+  assert.equal(calls, 2);
+});
+
+test('whenReady を渡しても complete なら即 done し、あとからの load は無視する', () => {
+  const cached = fakeImage({ complete: true, naturalWidth: 80 });
+  let readyCalls = 0;
+  let doneCalls = 0;
+  const whenReady = (image, onLoad, onError) => {
+    readyCalls += 1;
+    image.addEventListener('load', onLoad, { once: true });
+    image.addEventListener('error', onError, { once: true });
+    if (image.complete && image.naturalWidth) onLoad();
+  };
+  whenCardImageSettled(cached, () => { doneCalls += 1; }, whenReady);
+  assert.equal(readyCalls, 1);
+  assert.equal(doneCalls, 1);
+  cached.emit('load');
+  assert.equal(doneCalls, 1);
 });

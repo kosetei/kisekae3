@@ -566,15 +566,25 @@ function startLazyCardImage(img, done) {
     return;
   }
   delete img.dataset.src;
+  img.src = url;
+  // src を付けたあとで待つ。キャッシュ済みで load が来なくても complete なら枠を返す（#45 と同じ）
+  const whenReady = window.ImageSwitch && window.ImageSwitch.whenImageReady;
+  if (window.LazyCards && window.LazyCards.whenCardImageSettled) {
+    window.LazyCards.whenCardImageSettled(img, done, whenReady);
+    return;
+  }
   let settled = false;
   const finish = () => {
     if (settled) return;
     settled = true;
     done();
   };
-  img.addEventListener('load', finish, { once: true });
-  img.addEventListener('error', finish, { once: true });
-  img.src = url;
+  if (typeof whenReady === 'function') whenReady(img, finish, finish);
+  else {
+    img.addEventListener('load', finish, { once: true });
+    img.addEventListener('error', finish, { once: true });
+  }
+  if (img.complete) finish();
 }
 
 const lazyCardQueue = window.LazyCards

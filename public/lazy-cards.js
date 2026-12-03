@@ -52,8 +52,27 @@
     };
   }
 
+  // src を付けたあとで呼ぶ。キャッシュ済みで load/error が来なくても complete なら done を一度だけ呼ぶ。
+  // whenReady があればそれを先に使う（ImageSwitch.whenImageReady など）。成功・失敗どちらも done だけが必要。
+  function whenCardImageSettled(image, done, whenReady) {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (typeof done === 'function') done();
+    };
+    if (typeof whenReady === 'function') {
+      whenReady(image, finish, finish);
+    } else if (image && typeof image.addEventListener === 'function') {
+      image.addEventListener('load', finish, { once: true });
+      image.addEventListener('error', finish, { once: true });
+    }
+    if (image && image.complete) finish();
+  }
+
   root.LazyCards = {
     DEFAULT_CONCURRENCY,
     createLazyCardQueue,
+    whenCardImageSettled,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
