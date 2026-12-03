@@ -288,6 +288,79 @@ test('/api/catalog は fingerprint の ETag と 304、Cache-Control は no-cache
   assert.equal(catalog.characters[0].generated.d2.length, 1);
 });
 
+test('/store/ 画像は ETag と 304 があり、max-age は付けず、gzip しない', async () => {
+  const headers = { 'accept-encoding': 'gzip' };
+  const paths = [
+    '/store/characters/chara1.jpg',
+    '/store/clothes/d1.jpg',
+    '/store/generated/chara1/d1__2026-12-01T00-00-00-000-abcd1234.png',
+  ];
+  for (const urlPath of paths) {
+    const first = await request(ctx.port, urlPath, { headers });
+    assert.equal(first.status, 200, urlPath);
+    assert.equal(first.headers['content-encoding'], undefined, urlPath);
+    assert.ok(first.headers.etag, urlPath);
+    assert.ok(first.headers['last-modified'], urlPath);
+    const cacheControl = first.headers['cache-control'];
+    assert.equal(cacheControl == null || !/max-age/i.test(cacheControl), true, urlPath);
+    assert.equal(first.body.equals(TINY_JPEG), true, urlPath);
+
+    const again = await request(ctx.port, urlPath, {
+      headers: { ...headers, 'if-none-match': first.headers.etag },
+    });
+    assert.equal(again.status, 304, urlPath);
+    assert.equal(again.headers.etag, first.headers.etag, urlPath);
+    assert.equal(again.body.length, 0, urlPath);
+  }
+
+  const thumb = await request(ctx.port, '/thumb/characters/chara1.jpg');
+  assert.equal(thumb.status, 200);
+  assert.match(String(thumb.headers['cache-control'] || ''), /max-age=86400/);
+});
+
+test('/store/ 画像の Range は 206 を返し、If-Range 不一致なら全文を返す', async () => {
+  const urlPath = '/store/characters/chara1.jpg';
+  const full = await request(ctx.port, urlPath);
+  const ranged = await request(ctx.port, urlPath, { headers: { range: 'bytes=0-3' } });
+  assert.equal(ranged.status, 206);
+  assert.equal(ranged.headers['content-range'], `bytes 0-3/${full.body.length}`);
+  assert.equal(ranged.body.equals(full.body.subarray(0, 4)), true);
+  assert.equal(ranged.headers.etag, full.headers.etag);
+
+  const stale = await request(ctx.port, urlPath, {
+    headers: { range: 'bytes=0-3', 'if-range': '"not-the-current-etag"' },
+  });
+  assert.equal(stale.status, 200);
+  assert.equal(stale.body.equals(full.body), true);
+
+  const bad = await request(ctx.port, urlPath, { headers: { range: 'bytes=999999-9999999' } });
+  assert.equal(bad.status, 416);
+});
+
+test('カタログの画像 URL には mtime 由来の ?v= が付き、差し替え後に変わる', async () => {
+  const first = await request(ctx.port, '/api/catalog');
+  const catalog = JSON.parse(first.body.toString('utf8'));
+  const iconUrl = catalog.characters[0].iconUrl;
+  const dressUrl = catalog.clothes[0].url;
+  const generatedUrl = catalog.characters[0].generated.d1[0].url;
+  for (const url of [iconUrl, dressUrl, generatedUrl]) {
+    assert.match(url, /^\/store\/.+\?v=[0-9a-f]+-[0-9a-f]+$/);
+  }
+  const iconPath = iconUrl.split('?')[0];
+  const icon = await request(ctx.port, iconUrl);
+  assert.equal(icon.status, 200);
+  assert.equal(icon.body.equals(TINY_JPEG), true);
+
+  const file = path.join(ctx.store, 'characters', 'chara1.jpg');
+  const later = new Date(Date.now() + 2000);
+  fs.utimesSync(file, later, later);
+  const updated = await request(ctx.port, '/api/catalog');
+  const next = JSON.parse(updated.body.toString('utf8'));
+  assert.notEqual(next.characters[0].iconUrl, iconUrl);
+  assert.equal(next.characters[0].iconUrl.split('?')[0], iconPath);
+  assert.notEqual(updated.headers.etag, first.headers.etag);
+});
+
 test('after: stop server', async () => {
   await stopServer(ctx);
 });

@@ -21,6 +21,8 @@ import {
   gzipBuffer,
   isNotModified,
   negotiateEncoding,
+  parseBytesRange,
+  rangeIsFresh,
   requestAssetVersion,
   shouldCompress,
   staticCacheControl,
@@ -141,7 +143,10 @@ function invalidateCatalogCache() {
   CATALOG_CACHE.key = null;
 }
 
-// Cheap change signal: mtimeMs of every folder plus the metadata files.
+// Cheap change signal: mtimeMs of folders, metadata, and character/clothes image
+// files. Directory mtimes do not change when a file is overwritten in place, so
+// we also stamp those source images. Generated files get unique names and are
+// not stamped individually.
 function catalogFingerprint() {
   const parts = [];
   const stamp = (target) => {
@@ -149,6 +154,15 @@ function catalogFingerprint() {
       parts.push(`${target}=${fs.statSync(target).mtimeMs}`);
     } catch {
       parts.push(`${target}=missing`);
+    }
+  };
+  const stampImageFiles = (dir, intoDirectories = false) => {
+    for (const entry of readEntries(dir) ?? []) {
+      if (entry.isDirectory()) {
+        if (intoDirectories) stampImageFiles(path.join(dir, entry.name), false);
+        continue;
+      }
+      if (isImage(entry.name)) stamp(path.join(dir, entry.name));
     }
   };
   for (const file of [CLOTHES_DIR, CHARACTERS_DIR, GENERATED_DIR,
@@ -160,7 +174,24 @@ function catalogFingerprint() {
       if (entry.isDirectory()) stamp(path.join(parent, entry.name));
     }
   }
+  stampImageFiles(CLOTHES_DIR);
+  stampImageFiles(CHARACTERS_DIR, true);
   return parts.join('|');
+}
+
+function storeUrl(parts, filePathOrStat) {
+  const pathname = `/store/${parts.map((part) => encodeURIComponent(part)).join('/')}`;
+  try {
+    const stat = filePathOrStat && typeof filePathOrStat.mtimeMs === 'number'
+      ? filePathOrStat
+      : filePathOrStat
+        ? fs.statSync(filePathOrStat)
+        : null;
+    if (stat) return `${pathname}?v=${assetVersionFromStat(stat)}`;
+  } catch {
+    // ファイルが取れなければクエリなしで返す
+  }
+  return pathname;
 }
 
 function isCatalogItemId(id) {
@@ -186,9 +217,10 @@ function findCharacterImage(charactersDir, id, topEntries = null) {
     .sort((a, b) => a.name.localeCompare(b.name))[0];
 
   if (directImage) {
+    const filePath = path.join(charactersDir, directImage.name);
     return {
-      filePath: path.join(charactersDir, directImage.name),
-      url: `/store/characters/${encodeURIComponent(directImage.name)}`,
+      filePath,
+      url: storeUrl(['characters', directImage.name], filePath),
     };
   }
 
@@ -201,9 +233,10 @@ function findCharacterImage(charactersDir, id, topEntries = null) {
   const icon = files.find((f) => f.toLowerCase().startsWith('icon.')) ?? files[0] ?? null;
   if (!icon) return null;
 
+  const filePath = path.join(characterDir, icon);
   return {
-    filePath: path.join(characterDir, icon),
-    url: `/store/characters/${encodeURIComponent(id)}/${encodeURIComponent(icon)}`,
+    filePath,
+    url: storeUrl(['characters', id, icon], filePath),
   };
 }
 
@@ -217,9 +250,11 @@ function generatedIndex(generatedDir) {
     const base = path.basename(entry.name, path.extname(entry.name));
     const variantId = base.split('__')[0] || base;
     if (!byVariant.has(variantId)) byVariant.set(variantId, []);
+    const stat = fs.statSync(path.join(generatedDir, entry.name));
     byVariant.get(variantId).push({
       file: entry.name,
-      createdAt: fs.statSync(path.join(generatedDir, entry.name)).mtime.toISOString(),
+      createdAt: stat.mtime.toISOString(),
+      stat,
     });
   }
   return byVariant;
@@ -391,7 +426,7 @@ function scanCatalog() {
       name: item.alias || id.slice(0, 100),
       group: item.group || '',
       variantOf: item.variantOf || null,
-      url: `/store/clothes/${encodeURIComponent(entry.name)}`,
+      url: storeUrl(['clothes', entry.name], path.join(CLOTHES_DIR, entry.name)),
     });
   }
   clothingImages.sort((a, b) => naturalSort(a.id, b.id));
@@ -443,11 +478,11 @@ function scanCatalog() {
       const versions = [...seen.values()]
         .sort((a, b) => Number(b.file === primaryFile) - Number(a.file === primaryFile)
           || b.createdAt.localeCompare(a.createdAt))
-        .map(({ file, createdAt }) => ({
-          file,
-          url: `/store/generated/${id}/${encodeURIComponent(file)}`,
-          createdAt,
-          primary: file === primaryFile,
+        .map((image) => ({
+          file: image.file,
+          url: storeUrl(['generated', id, image.file], image.stat || path.join(GENERATED_DIR, id, image.file)),
+          createdAt: image.createdAt,
+          primary: image.file === primaryFile,
         }));
       // 未生成の服はキーごと省略する（クライアントは欠落を空配列として扱う）
       if (versions.length) generated[dress.id] = versions;
@@ -757,7 +792,7 @@ async function handleGenerate(res, body) {
     return json(res, 200, {
       status: 'existing',
       file: existing.file,
-      url: `/store/generated/${character}/${encodeURIComponent(existing.file)}`,
+      url: storeUrl(['generated', character, existing.file], path.join(generatedDir, existing.file)),
       createdAt: existing.createdAt,
     });
   }
@@ -837,7 +872,7 @@ async function handleGenerate(res, body) {
     status: 'generated',
     mock: Boolean(result.mock),
     file: result.file,
-    url: `/store/generated/${character}/${encodeURIComponent(result.file)}`,
+    url: storeUrl(['generated', character, result.file], path.join(generatedDir, result.file)),
     createdAt,
   });
 }
@@ -935,7 +970,7 @@ function handleUpload(res, body) {
       throw error;
     }
   }
-  return json(res, 201, { id, url: `/store/${dirName}/${encodeURIComponent(file)}` });
+  return json(res, 201, { id, url: storeUrl([dirName, file], path.join(targetDir, file)) });
 }
 
 function handleCatalogItem(res, body) {
@@ -1262,6 +1297,9 @@ function serveFile(res, baseDir, urlPath) {
 
   const mime = MIME[path.extname(target).toLowerCase()] ?? 'application/octet-stream';
   const kind = assetKindFromMime(mime);
+  const isPublicAsset = kind === 'js' || kind === 'css' || kind === 'html';
+  // /store/ の画像など: ETag と 304 は付けるが、max-age は指定しない（保存期間はブラウザー任せ）
+  const isStoreFile = baseDir === STORE_DIR;
   const compress = shouldCompress({
     mime,
     length: stat.size,
@@ -1269,22 +1307,24 @@ function serveFile(res, baseDir, urlPath) {
     range: req?.headers.range,
   });
   const encoding = compress ? 'gzip' : null;
-  const cacheable = kind === 'js' || kind === 'css' || kind === 'html';
   const headers = { 'Content-Type': mime };
-  if (cacheable) {
+  if (isPublicAsset || isStoreFile) {
+    headers.ETag = fileEtag(stat, encoding);
+    headers['Last-Modified'] = stat.mtime.toUTCString();
+  }
+  if (isPublicAsset) {
     const requested = requestAssetVersion(req ? new URL(req.url, 'http://localhost') : '');
     const current = assetVersionFromStat(stat);
     const versioned = (kind === 'js' || kind === 'css') && requested != null && requested === current;
-    headers.ETag = fileEtag(stat, encoding);
-    headers['Last-Modified'] = stat.mtime.toUTCString();
     headers.Vary = 'Accept-Encoding';
     const cacheControl = staticCacheControl({ kind, versioned });
     if (cacheControl) headers['Cache-Control'] = cacheControl;
-    if (isNotModified(req?.headers || {}, { etag: headers.ETag, mtime: stat.mtime })) {
-      res.writeHead(304, headers);
-      res.end();
-      return;
-    }
+  }
+  if ((isPublicAsset || isStoreFile)
+    && isNotModified(req?.headers || {}, { etag: headers.ETag, mtime: stat.mtime })) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
   }
 
   if (compress) {
@@ -1295,7 +1335,32 @@ function serveFile(res, baseDir, urlPath) {
     return;
   }
 
-  if (cacheable) headers['Content-Length'] = stat.size;
+  const rangeHeader = req?.headers.range;
+  const range = (!encoding && rangeHeader)
+    ? parseBytesRange(rangeHeader, stat.size)
+    : null;
+  const allowRange = range && range.start != null
+    && rangeIsFresh(req?.headers['if-range'], { etag: headers.ETag, mtime: stat.mtime });
+  if (range?.unsatisfiable) {
+    headers['Content-Range'] = `bytes */${stat.size}`;
+    res.writeHead(416, headers);
+    res.end();
+    return;
+  }
+  if (allowRange) {
+    const length = range.end - range.start + 1;
+    headers['Content-Range'] = `bytes ${range.start}-${range.end}/${stat.size}`;
+    headers['Accept-Ranges'] = 'bytes';
+    headers['Content-Length'] = length;
+    res.writeHead(206, headers);
+    fs.createReadStream(target, { start: range.start, end: range.end }).pipe(res);
+    return;
+  }
+
+  if (isPublicAsset || isStoreFile) {
+    headers['Accept-Ranges'] = 'bytes';
+    headers['Content-Length'] = stat.size;
+  }
   res.writeHead(200, headers);
   fs.createReadStream(target).pipe(res);
 }
