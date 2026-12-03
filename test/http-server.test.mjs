@@ -315,7 +315,7 @@ test('/store/ 画像は ETag と 304 があり、?v= 一致時だけ長期キャ
     const version = assetVersionFromStat(fs.statSync(file));
     const versioned = await request(ctx.port, `${urlPath}?v=${version}`, { headers });
     assert.equal(versioned.status, 200, urlPath);
-    assert.equal(versioned.headers['cache-control'], 'public, max-age=31536000, immutable', urlPath);
+    assert.equal(versioned.headers['cache-control'], 'private, max-age=31536000, immutable', urlPath);
 
     const stale = await request(ctx.port, `${urlPath}?v=not-the-current-version`, { headers });
     assert.equal(stale.status, 200, urlPath);
@@ -344,7 +344,7 @@ test('/thumb/ は元画像の ?v= が一致するときだけ長期キャッシ�
 
   const versioned = await request(ctx.port, `/thumb/characters/chara1.jpg?v=${sourceVersion}`);
   assert.equal(versioned.status, 200);
-  assert.equal(versioned.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.equal(versioned.headers['cache-control'], 'private, max-age=31536000, immutable');
   assert.equal(versioned.headers.etag, bare.headers.etag);
 
   const thumbFile = path.join(ctx.store, 'thumbs', 'characters', 'chara1.jpg.webp');
@@ -366,7 +366,7 @@ test('/thumb/ は元画像の ?v= が一致するときだけ長期キャッシ�
   const thumbFromCatalog = iconUrl.replace('/store/', '/thumb/');
   const fromCatalog = await request(ctx.port, thumbFromCatalog);
   assert.equal(fromCatalog.status, 200);
-  assert.equal(fromCatalog.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.equal(fromCatalog.headers['cache-control'], 'private, max-age=31536000, immutable');
 
   const broken = path.join(ctx.store, 'clothes', 'broken.jpg');
   fs.writeFileSync(broken, 'not-a-real-jpeg');

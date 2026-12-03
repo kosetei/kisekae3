@@ -124,7 +124,7 @@ test('キャッシュ方針: HTML は no-cache、バージョン一致の JS/CSS
   assert.equal(staticCacheControl({ kind: 'html' }), 'no-cache');
   assert.equal(staticCacheControl({ kind: 'js', versioned: true }), 'public, max-age=31536000, immutable');
   assert.equal(staticCacheControl({ kind: 'css', versioned: true }), 'public, max-age=31536000, immutable');
-  assert.equal(staticCacheControl({ kind: 'image', versioned: true }), 'public, max-age=31536000, immutable');
+  assert.equal(staticCacheControl({ kind: 'image', versioned: true }), 'private, max-age=31536000, immutable');
   assert.equal(staticCacheControl({ kind: 'js', versioned: false }), 'no-cache');
   assert.equal(staticCacheControl({ kind: 'css' }), 'no-cache');
   assert.equal(staticCacheControl({ kind: 'image', versioned: false }), null);
