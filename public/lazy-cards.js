@@ -40,6 +40,15 @@
         }
         pump();
       },
+      // 既存の待ちの前に入れる。詳細から戻ったときの上側カードなど、IO を待たず始めたいとき用。6 枠は守る
+      enqueueFront(items) {
+        const list = [];
+        for (const item of items) {
+          if (item) list.push(item);
+        }
+        for (let i = list.length - 1; i >= 0; i -= 1) pending.unshift(list[i]);
+        pump();
+      },
       // 一覧を描き直すとき、前の枠の計数を忘れる(ブラウザーで始まったダウンロード自体は止められない)
       reset() {
         pending.length = 0;

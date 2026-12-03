@@ -619,17 +619,22 @@ function lazyImageObserverInstance() {
   return lazyImageObserver;
 }
 
-// immediate: 詳細から戻ったとき戻り先より上のカードは、高さを確定させるためキュー不经由で先に読み込む
+// immediate: 詳細から戻ったとき戻り先より上のカードは、IO を待たず同じキューの先頭に入れる（6 枠は守る）
 function observeLazyCardImages(images, { immediate = false } = {}) {
-  const observer = immediate ? null : lazyImageObserverInstance();
-  for (const img of images) {
-    if (!img?.dataset.src) continue;
-    if (!observer) {
-      startLazyCardImage(img, () => {});
-      continue;
-    }
-    observer.observe(img);
+  const list = [...images].filter((img) => img?.dataset.src);
+  if (!list.length) return;
+  if (immediate) {
+    if (lazyCardQueue) lazyCardQueue.enqueueFront(list);
+    else list.forEach((img) => startLazyCardImage(img, () => {}));
+    return;
   }
+  const observer = lazyImageObserverInstance();
+  if (!observer) {
+    if (lazyCardQueue) lazyCardQueue.enqueue(list);
+    else list.forEach((img) => startLazyCardImage(img, () => {}));
+    return;
+  }
+  for (const img of list) observer.observe(img);
 }
 
 // 並び替え・画像表示・フォルダを変えたときだけ呼ぶ。1 batch に戻して先頭から描き直す
@@ -1045,7 +1050,7 @@ function renderCharacterList() {
       characterMasonry = setupCharacterMasonry(grid);
       characterMasonry.addCards([...grid.querySelectorAll('.character-card')]);
     }
-    // 戻り先より上のカード (画面外) は高さを確定させるため先に、残りは画面近くで上から順に読み込む
+    // 戻り先より上のカード (画面外) は高さを確定させるため同じキューの先頭へ。残りは画面近くから
     resetLazyCardQueue();
     const cardImages = [...grid.querySelectorAll('.character-card img[data-src]')];
     observeLazyCardImages(cardImages.slice(0, Math.max(returnIndex, 0)), { immediate: true });

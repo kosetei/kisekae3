@@ -147,3 +147,38 @@ test('whenReady を渡しても complete なら即 done し、あとからの lo
   cached.emit('load');
   assert.equal(doneCalls, 1);
 });
+test('enqueueFront は既存の待ちの前に、渡した順のまま入れる', () => {
+  const started = [];
+  const dones = [];
+  const queue = createLazyCardQueue({
+    concurrency: 2,
+    load: (item, done) => {
+      started.push(item);
+      dones.push(done);
+    },
+  });
+  queue.enqueue(['a', 'b', 'c', 'd']);
+  assert.deepEqual(started, ['a', 'b']);
+  queue.enqueueFront(['x', 'y']);
+  assert.deepEqual({...queue.stats()}, { pending: 4, active: 2, concurrency: 2 });
+  dones[0]();
+  dones[1]();
+  assert.deepEqual(started, ['a', 'b', 'x', 'y']);
+  dones[2]();
+  dones[3]();
+  assert.deepEqual(started, ['a', 'b', 'x', 'y', 'c', 'd']);
+});
+
+test('待ちが空なら enqueueFront もすぐ枠の分だけ始める', () => {
+  const started = [];
+  const queue = createLazyCardQueue({
+    concurrency: 2,
+    load: (item, done) => {
+      started.push(item);
+      done();
+    },
+  });
+  queue.enqueueFront(['p', 'q', 'r']);
+  assert.deepEqual(started, ['p', 'q', 'r']);
+});
+
