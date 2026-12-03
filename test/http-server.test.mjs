@@ -386,6 +386,54 @@ test('/thumb/ は元画像の ?v= が一致するときだけ長期キャッシ�
   assert.equal(fallbackAgain.body.length, 0);
 });
 
+test('/display/ はキャラ画面用 2 段目。?v= 一致時だけ長期キャッシュし、フォールバックは no-store', async () => {
+  const source = path.join(ctx.store, 'clothes', 'd2.jpg');
+  const sourceVersion = assetVersionFromStat(fs.statSync(source));
+  const bare = await request(ctx.port, '/display/clothes/d2.jpg');
+  assert.equal(bare.status, 200);
+  const bareCache = bare.headers['cache-control'];
+  assert.equal(bareCache == null || !/max-age/i.test(bareCache), true);
+  assert.match(bare.headers['content-type'], /image\/webp/);
+  assert.ok(bare.headers.etag);
+  assert.ok(bare.headers['last-modified']);
+  assert.equal(bare.headers['content-encoding'], undefined);
+
+  // display 変種のキャッシュは thumb と別ファイル
+  assert.ok(fs.existsSync(path.join(ctx.store, 'thumbs', 'clothes', 'd2.jpg@display.webp')));
+  assert.equal(fs.existsSync(path.join(ctx.store, 'thumbs', 'clothes', 'd2.jpg.webp')), false);
+
+  const again = await request(ctx.port, '/display/clothes/d2.jpg', {
+    headers: { 'if-none-match': bare.headers.etag },
+  });
+  assert.equal(again.status, 304);
+  assert.equal(again.body.length, 0);
+
+  const versioned = await request(ctx.port, `/display/clothes/d2.jpg?v=${sourceVersion}`);
+  assert.equal(versioned.status, 200);
+  assert.equal(versioned.headers['cache-control'], 'private, max-age=31536000, immutable');
+  assert.equal(versioned.headers.etag, bare.headers.etag);
+
+  const stale = await request(ctx.port, '/display/clothes/d2.jpg?v=not-the-current-version');
+  const staleCache = stale.headers['cache-control'];
+  assert.equal(staleCache == null || !/max-age/i.test(staleCache), true);
+
+  // カタログの URL (store) を display に置き換えると ?v= 一致で長期キャッシュになる
+  const catalog = JSON.parse((await request(ctx.port, '/api/catalog')).body.toString('utf8'));
+  const dressUrl = catalog.clothes.find((d) => d.url.includes('/clothes/d2.jpg'))?.url;
+  assert.ok(dressUrl);
+  const fromCatalog = await request(ctx.port, dressUrl.replace('/store/', '/display/'));
+  assert.equal(fromCatalog.status, 200);
+  assert.equal(fromCatalog.headers['cache-control'], 'private, max-age=31536000, immutable');
+
+  const broken = path.join(ctx.store, 'clothes', 'broken-display.jpg');
+  fs.writeFileSync(broken, 'not-a-real-jpeg');
+  const brokenVersion = assetVersionFromStat(fs.statSync(broken));
+  const fallback = await request(ctx.port, `/display/clothes/broken-display.jpg?v=${brokenVersion}`);
+  assert.equal(fallback.status, 200);
+  assert.equal(fallback.headers['cache-control'], 'no-store');
+  assert.equal(fallback.body.toString(), 'not-a-real-jpeg');
+});
+
 test('/store/ 画像の Range は 206 を返し、If-Range 不一致なら全文を返す', async () => {
   const urlPath = '/store/characters/chara1.jpg';
   const full = await request(ctx.port, urlPath);

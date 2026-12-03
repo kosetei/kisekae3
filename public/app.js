@@ -184,6 +184,10 @@ function findCharacter(id) {
 function thumbUrl(url) {
   return window.CharacterSlideshow ? window.CharacterSlideshow.listDisplayUrl(url) : url;
 }
+// キャラ画面のメイン画像: /display/ の 1600px WebP（character-slideshow.js が無い環境は元画像）
+function displayUrl(url) {
+  return window.CharacterSlideshow ? window.CharacterSlideshow.stageDisplayUrl(url) : url;
+}
 
 function generatedCount(char) {
   return Object.values(char.generated || {}).filter((versions) => versions && versions.length > 0).length;
@@ -542,15 +546,47 @@ function sortedCharacterListItems() {
   return items;
 }
 
-// eager: 詳細から戻ったとき、戻り先より上のカードは先に読み込んで高さを確定させる
-function characterCardHtml(c, { eager = false } = {}) {
+// data-src: 画面に近くになったカードからダウンロードする（並列数はブラウザー任せ）
+function characterCardHtml(c) {
   return `
     <a class="card character-card" href="#/char/${esc(c.id)}" data-character-id="${esc(c.id)}" aria-label="${esc(c.name)}">
-      ${c.iconUrl ? `<span class="character-card-media"><img src="${esc(window.CharacterSlideshow ? window.CharacterSlideshow.listDisplayUrl(c.iconUrl) : c.iconUrl)}" alt="" loading="${eager ? 'eager' : 'lazy'}" /></span>` : '<div class="noimg">No icon</div>'}
+      ${c.iconUrl ? `<span class="character-card-media"><img data-src="${esc(window.CharacterSlideshow ? window.CharacterSlideshow.listDisplayUrl(c.iconUrl) : c.iconUrl)}" alt="" /></span>` : '<div class="noimg">No icon</div>'}
       <div class="meta">
         <span class="count">${generatedCount(c)} / ${state.catalog.clothes.length} 生成済み</span>
       </div>
     </a>`;
+}
+
+// 一覧サムネイルの遅延読み込み。画面の 600px 手前から読み始める（「さらに表示」の先読みと同じ幅）
+let lazyImageObserver = null;
+function lazyImageObserverInstance() {
+  if (!lazyImageObserver && 'IntersectionObserver' in window) {
+    lazyImageObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const img = entry.target;
+        lazyImageObserver.unobserve(img);
+        if (!img.dataset.src) continue;
+        img.src = img.dataset.src;
+        delete img.dataset.src;
+      }
+    }, { rootMargin: '600px 0px' });
+  }
+  return lazyImageObserver;
+}
+
+// immediate: 詳細から戻ったとき戻り先より上のカードは、高さを確定させるため先に読み込む
+function observeLazyCardImages(images, { immediate = false } = {}) {
+  const observer = immediate ? null : lazyImageObserverInstance();
+  for (const img of images) {
+    if (!img?.dataset.src) continue;
+    if (!observer) {
+      img.src = img.dataset.src;
+      delete img.dataset.src;
+      continue;
+    }
+    observer.observe(img);
+  }
 }
 
 // 並び替え・画像表示・フォルダを変えたときだけ呼ぶ。1 batch に戻して先頭から描き直す
@@ -705,6 +741,7 @@ function loadMoreCharacters({ focus = false } = {}) {
   const newCards = [...view.grid.querySelectorAll('.character-card')].slice(start);
   characterMasonry?.addCards(newCards);
   observeSlideshowCards(newCards);
+  observeLazyCardImages(newCards.map((card) => card.querySelector('img')));
   updateCharacterLoadMore({ announce: true });
   persistCharacterListState();
   if (focus) newCards[0]?.focus();
@@ -913,7 +950,7 @@ function renderCharacterList() {
   }
   state.characterLoadedCount = Math.max(CHARACTER_PAGE_SIZE, state.characterLoadedCount || 0);
   const cards = items.slice(0, state.characterLoadedCount)
-    .map((c, index) => characterCardHtml(c, { eager: index < returnIndex }))
+    .map((c) => characterCardHtml(c))
     .join('');
   const characterListControls = showList && items.length
     ? `<div class="character-list-toolbar">
@@ -964,6 +1001,10 @@ function renderCharacterList() {
       characterMasonry = setupCharacterMasonry(grid);
       characterMasonry.addCards([...grid.querySelectorAll('.character-card')]);
     }
+    // 戻り先より上のカード (画面外) は高さを確定させるため先に、残りは画面近くで読み込む
+    const cardImages = [...grid.querySelectorAll('.character-card img[data-src]')];
+    observeLazyCardImages(cardImages.slice(0, Math.max(returnIndex, 0)), { immediate: true });
+    observeLazyCardImages(cardImages.slice(Math.max(returnIndex, 0)));
     updateCharacterLoadMore();
     characterListView.button.addEventListener('click', () => loadMoreCharacters({ focus: true }));
     if ('IntersectionObserver' in window) {
@@ -1050,7 +1091,7 @@ function renderClothesPage() {
     ? []
     : sortVisibleClothes(clothesFolders.find(([group]) => group === state.catalogFolders.clothes)?.[1] || []);
   const cards = visibleClothes.map((d) => `
-    <div class="card small"><img src="${esc(thumbUrl(d.url))}" alt="${esc(d.name)}" loading="lazy" /><div class="meta"><strong>${esc(d.name)}</strong><span class="generated-count">${esc(clothesGeneratedCountLabel(d))}</span></div></div>`).join('');
+    <div class="card small"><img data-src="${esc(thumbUrl(d.url))}" alt="${esc(d.name)}" /><div class="meta"><strong>${esc(d.name)}</strong><span class="generated-count">${esc(clothesGeneratedCountLabel(d))}</span></div></div>`).join('');
   const showList = state.catalogFolders.clothes !== null;
   app.innerHTML = `
     ${renderPageNav('clothes')}
@@ -1068,6 +1109,7 @@ function renderClothesPage() {
     button.addEventListener('click', selectCatalogFolder);
   });
   bindClothesSortControls();
+  observeLazyCardImages([...app.querySelectorAll('.grid.small img[data-src]')]);
 }
 
 function renderCatalogEditorPage(type) {
@@ -1404,11 +1446,11 @@ function renderCharacterView() {
   const versions = sel ? generatedVersions(char, sel) : [];
   const selected = sel ? selectedVersion(char, sel) : null;
   const selUrl = selected?.url || null;
-  const displaySrc = selUrl || char.iconUrl;
+  const displaySrc = displayUrl(selUrl || char.iconUrl);
   if (state.stageCharacter !== char.id) {
     abortStageImageTransition();
     state.stageCharacter = char.id;
-    state.stageDisplayedSrc = char.iconUrl;
+    state.stageDisplayedSrc = displayUrl(char.iconUrl);
   }
   const missing = state.catalog.clothes.filter((d) => !generatedVersions(char, d.id).length);
   const { dressFolders, scopedDresses } = scopedDressesForCharacter();
@@ -2001,7 +2043,7 @@ function preloadGeneratedNeighbors(char, list, currentId) {
     const version = selectedVersion(char, dress.id);
     if (!version?.url) continue;
     const image = new Image();
-    image.src = version.url;
+    image.src = displayUrl(version.url);
   }
 }
 

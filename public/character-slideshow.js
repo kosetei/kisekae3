@@ -18,6 +18,15 @@
     return `/thumb/${pathname.slice('/store/'.length)}${query}`;
   }
 
+  // キャラ画面のメイン画像は /display/ の 1600px WebP（生成画像は原生サイズのまま再圧縮で高画質）
+  function stageDisplayUrl(url) {
+    if (typeof url !== 'string' || !url.startsWith('/store/')) return url;
+    const queryAt = url.indexOf('?');
+    const pathname = queryAt === -1 ? url : url.slice(0, queryAt);
+    const query = queryAt === -1 ? '' : url.slice(queryAt);
+    return `/display/${pathname.slice('/store/'.length)}${query}`;
+  }
+
   function imageUrlsForCharacter(character) {
     if (!character) return [];
     const urls = [];
@@ -227,6 +236,7 @@
     FADE_MS,
     VISIBLE_RATIO,
     listDisplayUrl,
+    stageDisplayUrl,
     imageUrlsForCharacter,
     pickNextUrl,
     isOnCooldown,

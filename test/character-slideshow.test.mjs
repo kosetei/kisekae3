@@ -46,6 +46,11 @@ test('キャラの画像 URL を重複なく集める', () => {
   assert.equal(Slideshow.listDisplayUrl('/store/characters/chara1.png'), '/thumb/characters/chara1.png');
   assert.equal(Slideshow.listDisplayUrl('https://example.test/x.png'), 'https://example.test/x.png');
   assert.equal(Slideshow.listDisplayUrl('/store/characters/chara1.png?v=11f0-ff'), '/thumb/characters/chara1.png?v=11f0-ff');
+  // キャラ画面のメイン画像は /display/ の 2 段目
+  assert.equal(Slideshow.stageDisplayUrl('/store/generated/chara1/d1.png'), '/display/generated/chara1/d1.png');
+  assert.equal(Slideshow.stageDisplayUrl('/store/characters/chara1.png?v=11f0-ff'), '/display/characters/chara1.png?v=11f0-ff');
+  assert.equal(Slideshow.stageDisplayUrl('https://example.test/x.png'), 'https://example.test/x.png');
+  assert.equal(Slideshow.stageDisplayUrl(null), null);
 });
 
 test('次の画像は今と違うものを選ぶ', () => {

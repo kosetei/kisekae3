@@ -1372,8 +1372,8 @@ function serveFile(res, baseDir, urlPath) {
 }
 
 
-async function serveThumbnail(res, urlPath) {
-  const result = await thumbnails.serve(urlPath);
+async function serveThumbnail(res, urlPath, variant = 'thumb') {
+  const result = await thumbnails.serve(urlPath, variant);
   if (result.error === 'forbidden') return json(res, 403, { error: 'forbidden' });
   if (result.error) return json(res, 404, { error: 'not found' });
   const req = requestOf();
@@ -1548,6 +1548,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname.startsWith('/thumb/')) {
       return await serveThumbnail(res, pathname.slice('/thumb/'.length));
+    }
+    if (pathname.startsWith('/display/')) {
+      return await serveThumbnail(res, pathname.slice('/display/'.length), 'display');
     }
     if (pathname.startsWith('/store/')) {
       return serveFile(res, STORE_DIR, pathname.slice('/store'.length));
