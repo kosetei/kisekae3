@@ -1370,10 +1370,27 @@ async function serveThumbnail(res, urlPath) {
   const result = await thumbnails.serve(urlPath);
   if (result.error === 'forbidden') return json(res, 403, { error: 'forbidden' });
   if (result.error) return json(res, 404, { error: 'not found' });
-  res.writeHead(200, {
+  const req = requestOf();
+  let stat;
+  try {
+    stat = fs.statSync(result.file);
+  } catch {
+    return json(res, 404, { error: 'not found' });
+  }
+  // 成功時はサムネイル、フォールバック時は元画像の mtime/size で ETag を付ける
+  const headers = {
     'Content-Type': result.mime,
     'Cache-Control': result.fallback ? 'no-store' : 'public, max-age=86400',
-  });
+    ETag: fileEtag(stat),
+    'Last-Modified': stat.mtime.toUTCString(),
+  };
+  if (isNotModified(req?.headers || {}, { etag: headers.ETag, mtime: stat.mtime })) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  headers['Content-Length'] = stat.size;
+  res.writeHead(200, headers);
   fs.createReadStream(result.file).pipe(res);
 }
 

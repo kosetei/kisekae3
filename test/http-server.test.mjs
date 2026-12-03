@@ -318,6 +318,40 @@ test('/store/ 画像は ETag と 304 があり、max-age は付けず、gzip し
   assert.match(String(thumb.headers['cache-control'] || ''), /max-age=86400/);
 });
 
+test('/thumb/ は成功時 max-age=86400 のまま ETag と 304 があり、フォールバックは no-store', async () => {
+  const first = await request(ctx.port, '/thumb/characters/chara1.jpg');
+  assert.equal(first.status, 200);
+  assert.match(String(first.headers['cache-control'] || ''), /max-age=86400/);
+  assert.ok(first.headers.etag);
+  assert.ok(first.headers['last-modified']);
+  assert.equal(first.headers['content-encoding'], undefined);
+  assert.match(first.headers['content-type'], /image\/webp/);
+
+  const again = await request(ctx.port, '/thumb/characters/chara1.jpg', {
+    headers: { 'if-none-match': first.headers.etag },
+  });
+  assert.equal(again.status, 304);
+  assert.equal(again.headers.etag, first.headers.etag);
+  assert.match(String(again.headers['cache-control'] || ''), /max-age=86400/);
+  assert.equal(again.body.length, 0);
+
+  const broken = path.join(ctx.store, 'clothes', 'broken.jpg');
+  fs.writeFileSync(broken, 'not-a-real-jpeg');
+  const fallback = await request(ctx.port, '/thumb/clothes/broken.jpg');
+  assert.equal(fallback.status, 200);
+  assert.equal(fallback.headers['cache-control'], 'no-store');
+  assert.ok(fallback.headers.etag);
+  assert.ok(fallback.headers['last-modified']);
+  assert.equal(fallback.body.toString(), 'not-a-real-jpeg');
+
+  const fallbackAgain = await request(ctx.port, '/thumb/clothes/broken.jpg', {
+    headers: { 'if-none-match': fallback.headers.etag },
+  });
+  assert.equal(fallbackAgain.status, 304);
+  assert.equal(fallbackAgain.headers['cache-control'], 'no-store');
+  assert.equal(fallbackAgain.body.length, 0);
+});
+
 test('/store/ 画像の Range は 206 を返し、If-Range 不一致なら全文を返す', async () => {
   const urlPath = '/store/characters/chara1.jpg';
   const full = await request(ctx.port, urlPath);
