@@ -44,6 +44,7 @@ test('キャラの画像 URL を重複なく集める', () => {
   assert.equal(Slideshow.listDisplayUrl('/store/generated/chara1/d1.png'), '/thumb/generated/chara1/d1.png');
   assert.equal(Slideshow.listDisplayUrl('/store/characters/chara1.png'), '/thumb/characters/chara1.png');
   assert.equal(Slideshow.listDisplayUrl('https://example.test/x.png'), 'https://example.test/x.png');
+  assert.equal(Slideshow.listDisplayUrl('/store/characters/chara1.png?v=11f0-ff'), '/thumb/characters/chara1.png?v=11f0-ff');
 });
 
 test('次の画像は今と違うものを選ぶ', () => {

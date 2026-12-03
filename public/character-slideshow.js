@@ -12,7 +12,10 @@
   // 一覧・小さな服画像は /thumb/ の縮小 WebP を使う（大きいメイン画像と生成用は /store/ のまま）
   function listDisplayUrl(url) {
     if (typeof url !== 'string' || !url.startsWith('/store/')) return url;
-    return `/thumb/${url.slice('/store/'.length)}`;
+    const queryAt = url.indexOf('?');
+    const pathname = queryAt === -1 ? url : url.slice(0, queryAt);
+    const query = queryAt === -1 ? '' : url.slice(queryAt);
+    return `/thumb/${pathname.slice('/store/'.length)}${query}`;
   }
 
   function imageUrlsForCharacter(character) {

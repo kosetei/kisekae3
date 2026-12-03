@@ -15,6 +15,8 @@ import {
   isNotModified,
   negotiateEncoding,
   notModifiedSince,
+  parseBytesRange,
+  rangeIsFresh,
   requestAssetVersion,
   shouldCompress,
   staticCacheControl,
@@ -144,4 +146,18 @@ test('index.html のアセットに ?v= を付け、バージョンは mtime と
   );
   assert.equal(requestAssetVersion('/app.js?v=11f0-ff'), '11f0-ff');
   assert.equal(requestAssetVersion('/app.js'), null);
+});
+
+test('bytes Range は単一範囲だけ解釈する', () => {
+  assert.deepEqual(parseBytesRange('bytes=0-9', 100), { start: 0, end: 9 });
+  assert.deepEqual(parseBytesRange('bytes=10-', 100), { start: 10, end: 99 });
+  assert.deepEqual(parseBytesRange('bytes=-10', 100), { start: 90, end: 99 });
+  assert.deepEqual(parseBytesRange('bytes=0-999', 100), { start: 0, end: 99 });
+  assert.equal(parseBytesRange(undefined, 100), null);
+  assert.equal(parseBytesRange('', 100), null);
+  assert.deepEqual(parseBytesRange('bytes=100-200', 100), { unsatisfiable: true });
+  assert.deepEqual(parseBytesRange('bytes=0-10,20-30', 100), { unsatisfiable: true });
+  assert.equal(rangeIsFresh(undefined, { etag: '"abc"' }), true);
+  assert.equal(rangeIsFresh('"abc"', { etag: '"abc"' }), true);
+  assert.equal(rangeIsFresh('"other"', { etag: '"abc"' }), false);
 });
