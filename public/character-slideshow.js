@@ -9,7 +9,7 @@
   const FADE_MS = 1500;
   const VISIBLE_RATIO = 0.5;
 
-  // 一覧・小さな服画像は /thumb/ の縮小 WebP を使う（大きいメイン画像と生成用は /store/ のまま）
+  // 一覧・小さな服画像は /thumb/ の縮小 WebP を使う
   function listDisplayUrl(url) {
     if (typeof url !== 'string' || !url.startsWith('/store/')) return url;
     const queryAt = url.indexOf('?');
@@ -18,7 +18,9 @@
     return `/thumb/${pathname.slice('/store/'.length)}${query}`;
   }
 
-  // キャラ画面のメイン画像は /display/ の 1600px WebP（生成画像は原生サイズのまま再圧縮で高画質）
+  // キャラ画面のメイン画像は /display/ の 1600px WebP（生成画像は原生サイズのまま再圧縮で高画質）。
+  // この WebP は非プログレッシブなので、1 秒待って重ねても上から順に描かれることはほぼない。
+  // 1 秒の途中表示は、遅い回線で読み込み完了まで古い画像を残すのが主になる。
   function stageDisplayUrl(url) {
     if (typeof url !== 'string' || !url.startsWith('/store/')) return url;
     const queryAt = url.indexOf('?');

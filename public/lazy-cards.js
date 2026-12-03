@@ -40,6 +40,15 @@
         }
         pump();
       },
+      // 既存の待ちの前に入れる。詳細から戻ったときの上側カードなど、IO を待たず始めたいとき用。6 枠は守る
+      enqueueFront(items) {
+        const list = [];
+        for (const item of items) {
+          if (item) list.push(item);
+        }
+        for (let i = list.length - 1; i >= 0; i -= 1) pending.unshift(list[i]);
+        pump();
+      },
       // 一覧を描き直すとき、前の枠の計数を忘れる(ブラウザーで始まったダウンロード自体は止められない)
       reset() {
         pending.length = 0;
@@ -52,8 +61,27 @@
     };
   }
 
+  // src を付けたあとで呼ぶ。キャッシュ済みで load/error が来なくても complete なら done を一度だけ呼ぶ。
+  // whenReady があればそれを先に使う（ImageSwitch.whenImageReady など）。成功・失敗どちらも done だけが必要。
+  function whenCardImageSettled(image, done, whenReady) {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (typeof done === 'function') done();
+    };
+    if (typeof whenReady === 'function') {
+      whenReady(image, finish, finish);
+    } else if (image && typeof image.addEventListener === 'function') {
+      image.addEventListener('load', finish, { once: true });
+      image.addEventListener('error', finish, { once: true });
+    }
+    if (image && image.complete) finish();
+  }
+
   root.LazyCards = {
     DEFAULT_CONCURRENCY,
     createLazyCardQueue,
+    whenCardImageSettled,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
