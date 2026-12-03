@@ -39,6 +39,7 @@ const savedCharacterList = loadCharacterListState();
 
 const state = {
   catalog: null,
+  settingsReady: false,
   selectedCatalogItems: { character: new Set(), clothes: new Set() },
   catalogFolders: { characters: savedCharacterList.folder, clothes: '' },
   characterSort: ['default', 'generated', 'recent'].includes(savedCharacterList.sort) ? savedCharacterList.sort : 'generated',
@@ -185,11 +186,11 @@ function thumbUrl(url) {
 }
 
 function generatedCount(char) {
-  return Object.values(char.generated).filter((versions) => versions.length > 0).length;
+  return Object.values(char.generated || {}).filter((versions) => versions && versions.length > 0).length;
 }
 
 function latestGeneratedAt(char) {
-  return Object.values(char.generated).flat().reduce((latest, version) => {
+  return Object.values(char.generated || {}).flat().reduce((latest, version) => {
     const createdAt = Date.parse(version.createdAt);
     return Number.isFinite(createdAt) ? Math.max(latest, createdAt) : latest;
   }, 0);
@@ -2592,7 +2593,96 @@ async function createCatalogGroup(event) {
 // routing
 // ---------------------------------------------------------------------------
 
+function parseRoute(hash = location.hash) {
+  const characterMatch = hash.match(/^#\/char\/([A-Za-z0-9_-]+)/);
+  const pageMatch = hash.match(/^#\/(clothes|editor|upload)(?:\/(character|clothes))?(?:\/|$)/);
+  const page = pageMatch ? pageMatch[1] : 'home';
+  return {
+    currentCharacter: characterMatch ? characterMatch[1] : null,
+    page,
+    editorSection: page === 'editor' && pageMatch?.[2] === 'clothes' ? 'clothes' : 'character',
+  };
+}
+
+function needsPromptSettings(hash = location.hash) {
+  return Boolean(parseRoute(hash).currentCharacter);
+}
+
+function applyServerConfig(config) {
+  state.defaultPrompt = config.prompt;
+  state.characterPrompt = '';
+  state.characterPromptBaseline = '';
+  state.dressPrompt = state.defaultPrompt;
+  state.dressPromptBaseline = state.defaultPrompt;
+  state.prompt = state.defaultPrompt;
+  state.promptBaseline = state.defaultPrompt;
+  state.seed = config.seed ?? 0;
+}
+
+function shellHeading(route) {
+  if (route.currentCharacter) return 'キャラを表示';
+  if (route.page === 'clothes') return '登録済みの服を一覧表示';
+  if (route.page === 'editor') {
+    const typeName = route.editorSection === 'clothes' ? '服' : 'キャラ';
+    return `${typeName}の表示名・フォルダを編集`;
+  }
+  if (route.page === 'upload') return 'キャラ・服を追加';
+  return 'キャラを選ぶ';
+}
+
+function shellNavKey(route) {
+  if (route.currentCharacter) return 'home';
+  if (route.page === 'editor') return `editor-${route.editorSection}`;
+  return route.page === 'home' ? 'home' : route.page;
+}
+
+function renderShell() {
+  const route = parseRoute();
+  app.className = route.currentCharacter
+    ? 'character-page app-shell'
+    : route.page === 'home'
+      ? 'home-page app-shell'
+      : 'catalog-page app-shell';
+  const heading = shellHeading(route);
+  const status = '<p class="app-shell-status" role="status">読み込み中…</p>';
+  if (route.currentCharacter) {
+    app.innerHTML = `
+      <div class="character-toolbar">
+        <a href="#/">← キャラ一覧</a>
+        <h2>${esc(heading)}</h2>
+      </div>
+      ${status}
+      <div class="app-shell-stage" aria-hidden="true"></div>`;
+  } else {
+    const useClothesGrid = route.page === 'clothes';
+    const placeholders = (route.page === 'home' || useClothesGrid)
+      ? `<div class="character-list-toolbar app-shell-toolbar" aria-hidden="true">
+          <span class="app-shell-chip"></span>
+          <span class="app-shell-chip"></span>
+          <span class="character-list-toolbar-end"><span class="app-shell-chip"></span></span>
+        </div>
+        <div class="${useClothesGrid ? 'grid small app-shell-grid' : 'character-grid is-contain app-shell-grid'}">${
+          Array.from({ length: 8 }, () => (
+            `<div class="${useClothesGrid ? 'card small app-shell-card' : 'character-card card app-shell-card'}" aria-hidden="true"><div class="app-shell-media"></div><div class="meta app-shell-line"></div></div>`
+          )).join('')
+        }</div>`
+      : '';
+    app.innerHTML = `
+      ${renderPageNav(shellNavKey(route))}
+      <h2>${heading}</h2>
+      ${status}
+      ${placeholders}`;
+  }
+  app.setAttribute('aria-busy', 'true');
+}
+
 function route() {
+  const pending = parseRoute();
+  if (!state.catalog || (pending.currentCharacter && !state.settingsReady)) {
+    renderShell();
+    return;
+  }
+  app.removeAttribute('aria-busy');
   teardownCharacterList();
   const m = location.hash.match(/^#\/char\/([A-Za-z0-9_-]+)/);
   const pageMatch = location.hash.match(/^#\/(clothes|editor|upload)(?:\/(character|clothes))?(?:\/|$)/);
@@ -3043,16 +3133,31 @@ window.addEventListener('beforeunload', (event) => {
 });
 
 (async function init() {
-  await refreshCatalog();
-  const config = await api('/api/config');
-  state.promptSettings = await api('/api/prompt-settings');
-  state.defaultPrompt = config.prompt;
-  state.characterPrompt = '';
-  state.characterPromptBaseline = '';
-  state.dressPrompt = state.defaultPrompt;
-  state.dressPromptBaseline = state.defaultPrompt;
-  state.prompt = state.defaultPrompt;
-  state.promptBaseline = state.defaultPrompt;
-  state.seed = config.seed ?? 0;
-  route();
+  renderShell();
+  let catalogRouted = false;
+  const catalogPromise = refreshCatalog().then(() => {
+    if (!needsPromptSettings()) {
+      route();
+      catalogRouted = true;
+    }
+  });
+  const settingsPromise = Promise.all([
+    api('/api/config').then(applyServerConfig),
+    api('/api/prompt-settings').then((settings) => {
+      state.promptSettings = settings;
+    }),
+  ]).then(() => {
+    state.settingsReady = true;
+  });
+  try {
+    await Promise.all([catalogPromise, settingsPromise]);
+    if (needsPromptSettings() || !catalogRouted) route();
+  } catch (error) {
+    app.removeAttribute('aria-busy');
+    if (!state.catalog) {
+      app.innerHTML = `${renderPageNav(shellNavKey(parseRoute()))}<p class="error">読み込みに失敗しました: ${esc(error.message)}</p>`;
+    } else if (needsPromptSettings() && !state.settingsReady) {
+      app.innerHTML = `<div class="character-toolbar"><a href="#/">← キャラ一覧</a></div><p class="error">読み込みに失敗しました: ${esc(error.message)}</p>`;
+    }
+  }
 })();

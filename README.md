@@ -14,13 +14,23 @@ npm run thumbs   # 既存の画像のサムネイルをまとめて作る（任�
 
 VS Codeでは「タスク: タスクの実行」から「サーバー起動 (watchあり)」または「サーバー起動 (watchなし)」を選べます。
 
-画面ファイルの変更はサーバー再起動なしで反映されます。ブラウザーを再読み込みしてください。
+画面ファイルの変更はサーバー再起動なしで反映されます。ブラウザーを再読み込みしてください（`index.html` は毎回再検証し、JS/CSS の URL にバージョンが付くので、通常の再読み込みで新しいファイルを取ります）。
 
 LAN内の別端末からは、起動時に表示される `kisekae3 network` のURLへ接続してください。
 Windowsファイアウォールで許可を求められた場合は、プライベートネットワークでのアクセスを許可してください。
 このアプリには認証がないため、インターネットへ直接公開しないでください。
 
 依存パッケージなし（Node 18+ の標準機能のみ）。
+
+## 配信（gzip・キャッシュ・最初の画面）
+
+低速回線でも最初の UI を早く出すため、次のように配信します（追加の npm パッケージは使いません。圧縮は Node の `zlib` です）。
+
+- HTML / JS / CSS / JSON は、`Accept-Encoding` に `gzip` があれば圧縮して送ります（`Vary: Accept-Encoding`）。すでに圧縮されている画像や WebP、`/thumb/`、ごく小さい応答（256 バイト未満）は圧縮しません
+- `index.html` は `Cache-Control: no-cache` です。中の JS/CSS には `?v=<mtime>-<size>` を付けます。この値が今のファイルと一致するときだけ長期キャッシュ（`max-age` 1 年、`immutable`）にします。`?v` が無い、または一致しない要求は `no-cache` と ETag で再検証します。こうすると、デプロイ後に古い JS が残りにくく、再訪では JS/CSS を再ダウンロードしなくて済みます
+- JS/CSS には ETag と `Last-Modified` が付き、条件付きリクエストには 304 を返します
+- `GET /api/catalog` も `no-cache` です。ETag はカタログの fingerprint（ディレクトリの mtime）から作り、変わっていなければ 304 を返します（本文の作り直しはしません）。未生成の服の空配列は JSON から省きます
+- 画面では、スクリプト到着後すぐにナビとスケルトンを出します。`/api/catalog`・`/api/config`・`/api/prompt-settings` は並列に取り、一覧はカタログが届いた時点で描画します（プロンプト設定はキャラ画面で使います）。スクリプトタグには `defer` を付けてあり、実行順は HTML に書いた順です
 
 ## データ構成（すべてフォルダの中身から自動でカタログ化）
 
@@ -57,7 +67,7 @@ store/
 
 API:
 
-- `GET /api/catalog` — キャラ・服・生成済みマップ
+- `GET /api/catalog` — キャラ・服・生成済みマップ。`Cache-Control: no-cache`。fingerprint 由来の ETag があり、未変更なら 304。未生成の服キーは省略
 - `GET /thumb/<characters|clothes|generated>/...` — 一覧用の縮小 WebP。元画像は `GET /store/...` のまま
 - `POST /api/catalog-group {type, group}` — キャラまたは服のフォルダを作成
 - `PUT /api/catalog-group {type, group, newGroup}` — フォルダ名を変更
