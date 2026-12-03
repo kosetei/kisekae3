@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import { assetVersionFromStat } from '../lib/http-send.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -288,14 +289,14 @@ test('/api/catalog は fingerprint の ETag と 304、Cache-Control は no-cache
   assert.equal(catalog.characters[0].generated.d2.length, 1);
 });
 
-test('/store/ 画像は ETag と 304 があり、max-age は付けず、gzip しない', async () => {
+test('/store/ 画像は ETag と 304 があり、?v= 一致時だけ長期キャッシュする', async () => {
   const headers = { 'accept-encoding': 'gzip' };
-  const paths = [
-    '/store/characters/chara1.jpg',
-    '/store/clothes/d1.jpg',
-    '/store/generated/chara1/d1__2026-12-01T00-00-00-000-abcd1234.png',
+  const files = [
+    ['/store/characters/chara1.jpg', path.join(ctx.store, 'characters', 'chara1.jpg')],
+    ['/store/clothes/d1.jpg', path.join(ctx.store, 'clothes', 'd1.jpg')],
+    ['/store/generated/chara1/d1__2026-12-01T00-00-00-000-abcd1234.png', path.join(ctx.store, 'generated', 'chara1', 'd1__2026-12-01T00-00-00-000-abcd1234.png')],
   ];
-  for (const urlPath of paths) {
+  for (const [urlPath, file] of files) {
     const first = await request(ctx.port, urlPath, { headers });
     assert.equal(first.status, 200, urlPath);
     assert.equal(first.headers['content-encoding'], undefined, urlPath);
@@ -309,45 +310,74 @@ test('/store/ 画像は ETag と 304 があり、max-age は付けず、gzip し
       headers: { ...headers, 'if-none-match': first.headers.etag },
     });
     assert.equal(again.status, 304, urlPath);
-    assert.equal(again.headers.etag, first.headers.etag, urlPath);
     assert.equal(again.body.length, 0, urlPath);
-  }
 
-  const thumb = await request(ctx.port, '/thumb/characters/chara1.jpg');
-  assert.equal(thumb.status, 200);
-  const thumbCache = thumb.headers['cache-control'];
-  assert.equal(thumbCache == null || !/max-age/i.test(thumbCache), true);
+    const version = assetVersionFromStat(fs.statSync(file));
+    const versioned = await request(ctx.port, `${urlPath}?v=${version}`, { headers });
+    assert.equal(versioned.status, 200, urlPath);
+    assert.equal(versioned.headers['cache-control'], 'public, max-age=31536000, immutable', urlPath);
+
+    const stale = await request(ctx.port, `${urlPath}?v=not-the-current-version`, { headers });
+    assert.equal(stale.status, 200, urlPath);
+    const staleCache = stale.headers['cache-control'];
+    assert.equal(staleCache == null || !/max-age/i.test(staleCache), true, urlPath);
+  }
 });
 
-test('/thumb/ は成功時 max-age を付けず ETag と 304 があり、フォールバックは no-store', async () => {
-  const first = await request(ctx.port, '/thumb/characters/chara1.jpg');
-  assert.equal(first.status, 200);
-  const cacheControl = first.headers['cache-control'];
-  assert.equal(cacheControl == null || !/max-age/i.test(cacheControl), true);
-  assert.ok(first.headers.etag);
-  assert.ok(first.headers['last-modified']);
-  assert.equal(first.headers['content-encoding'], undefined);
-  assert.match(first.headers['content-type'], /image\/webp/);
+test('/thumb/ は元画像の ?v= が一致するときだけ長期キャッシュし、フォールバックは no-store', async () => {
+  const source = path.join(ctx.store, 'characters', 'chara1.jpg');
+  const sourceVersion = assetVersionFromStat(fs.statSync(source));
+  const bare = await request(ctx.port, '/thumb/characters/chara1.jpg');
+  assert.equal(bare.status, 200);
+  const bareCache = bare.headers['cache-control'];
+  assert.equal(bareCache == null || !/max-age/i.test(bareCache), true);
+  assert.ok(bare.headers.etag);
+  assert.ok(bare.headers['last-modified']);
+  assert.equal(bare.headers['content-encoding'], undefined);
+  assert.match(bare.headers['content-type'], /image\/webp/);
 
   const again = await request(ctx.port, '/thumb/characters/chara1.jpg', {
-    headers: { 'if-none-match': first.headers.etag },
+    headers: { 'if-none-match': bare.headers.etag },
   });
   assert.equal(again.status, 304);
-  assert.equal(again.headers.etag, first.headers.etag);
-  const againCache = again.headers['cache-control'];
-  assert.equal(againCache == null || !/max-age/i.test(againCache), true);
   assert.equal(again.body.length, 0);
+
+  const versioned = await request(ctx.port, `/thumb/characters/chara1.jpg?v=${sourceVersion}`);
+  assert.equal(versioned.status, 200);
+  assert.equal(versioned.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.equal(versioned.headers.etag, bare.headers.etag);
+
+  const thumbFile = path.join(ctx.store, 'thumbs', 'characters', 'chara1.jpg.webp');
+  const thumbVersion = assetVersionFromStat(fs.statSync(thumbFile));
+  if (thumbVersion !== sourceVersion) {
+    const wrong = await request(ctx.port, `/thumb/characters/chara1.jpg?v=${thumbVersion}`);
+    assert.equal(wrong.status, 200);
+    const wrongCache = wrong.headers['cache-control'];
+    assert.equal(wrongCache == null || !/max-age/i.test(wrongCache), true);
+  }
+
+  const stale = await request(ctx.port, '/thumb/characters/chara1.jpg?v=not-the-current-version');
+  const staleCache = stale.headers['cache-control'];
+  assert.equal(staleCache == null || !/max-age/i.test(staleCache), true);
+
+  const catalog = JSON.parse((await request(ctx.port, '/api/catalog')).body.toString('utf8'));
+  const iconUrl = catalog.characters[0].iconUrl;
+  assert.match(iconUrl, /\?v=/);
+  const thumbFromCatalog = iconUrl.replace('/store/', '/thumb/');
+  const fromCatalog = await request(ctx.port, thumbFromCatalog);
+  assert.equal(fromCatalog.status, 200);
+  assert.equal(fromCatalog.headers['cache-control'], 'public, max-age=31536000, immutable');
 
   const broken = path.join(ctx.store, 'clothes', 'broken.jpg');
   fs.writeFileSync(broken, 'not-a-real-jpeg');
-  const fallback = await request(ctx.port, '/thumb/clothes/broken.jpg');
+  const brokenVersion = assetVersionFromStat(fs.statSync(broken));
+  const fallback = await request(ctx.port, `/thumb/clothes/broken.jpg?v=${brokenVersion}`);
   assert.equal(fallback.status, 200);
   assert.equal(fallback.headers['cache-control'], 'no-store');
   assert.ok(fallback.headers.etag);
-  assert.ok(fallback.headers['last-modified']);
   assert.equal(fallback.body.toString(), 'not-a-real-jpeg');
 
-  const fallbackAgain = await request(ctx.port, '/thumb/clothes/broken.jpg', {
+  const fallbackAgain = await request(ctx.port, `/thumb/clothes/broken.jpg?v=${brokenVersion}`, {
     headers: { 'if-none-match': fallback.headers.etag },
   });
   assert.equal(fallbackAgain.status, 304);

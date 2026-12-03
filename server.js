@@ -1298,7 +1298,7 @@ function serveFile(res, baseDir, urlPath) {
   const mime = MIME[path.extname(target).toLowerCase()] ?? 'application/octet-stream';
   const kind = assetKindFromMime(mime);
   const isPublicAsset = kind === 'js' || kind === 'css' || kind === 'html';
-  // /store/ の画像など: ETag と 304 は付けるが、max-age は指定しない（保存期間はブラウザー任せ）
+  // /store/ の画像: ?v= が今のファイルと一致すれば JS/CSS と同じ長期キャッシュ。そうでなければ max-age は付けない
   const isStoreFile = baseDir === STORE_DIR;
   const compress = shouldCompress({
     mime,
@@ -1312,13 +1312,18 @@ function serveFile(res, baseDir, urlPath) {
     headers.ETag = fileEtag(stat, encoding);
     headers['Last-Modified'] = stat.mtime.toUTCString();
   }
-  if (isPublicAsset) {
+  if (isPublicAsset || isStoreFile) {
     const requested = requestAssetVersion(req ? new URL(req.url, 'http://localhost') : '');
     const current = assetVersionFromStat(stat);
-    const versioned = (kind === 'js' || kind === 'css') && requested != null && requested === current;
-    headers.Vary = 'Accept-Encoding';
-    const cacheControl = staticCacheControl({ kind, versioned });
-    if (cacheControl) headers['Cache-Control'] = cacheControl;
+    const versioned = requested != null && requested === current;
+    if (isPublicAsset) {
+      headers.Vary = 'Accept-Encoding';
+      const cacheControl = staticCacheControl({ kind, versioned });
+      if (cacheControl) headers['Cache-Control'] = cacheControl;
+    } else {
+      const cacheControl = staticCacheControl({ kind: 'image', versioned });
+      if (cacheControl) headers['Cache-Control'] = cacheControl;
+    }
   }
   if ((isPublicAsset || isStoreFile)
     && isNotModified(req?.headers || {}, { etag: headers.ETag, mtime: stat.mtime })) {
@@ -1377,14 +1382,26 @@ async function serveThumbnail(res, urlPath) {
   } catch {
     return json(res, 404, { error: 'not found' });
   }
-  // 成功時はサムネイル、フォールバック時は元画像の mtime/size で ETag を付ける。
-  // 成功時は max-age を付けずブラウザーに任せる（/store/ と同じ）。失敗時だけ no-store。
+  // 返すファイル（成功時は WebP、失敗時は元画像）で ETag を付ける。
+  // 長期キャッシュの ?v= 判定は、カタログが付ける元画像のバージョンで行う（WebP の mtime ではない）。
   const headers = {
     'Content-Type': result.mime,
     ETag: fileEtag(stat),
     'Last-Modified': stat.mtime.toUTCString(),
   };
-  if (result.fallback) headers['Cache-Control'] = 'no-store';
+  if (result.fallback) {
+    headers['Cache-Control'] = 'no-store';
+  } else {
+    const requested = requestAssetVersion(req ? new URL(req.url, 'http://localhost') : '');
+    const current = (result.sourceMtimeMs != null && result.sourceSize != null)
+      ? assetVersionFromStat({ mtimeMs: result.sourceMtimeMs, size: result.sourceSize })
+      : null;
+    const cacheControl = staticCacheControl({
+      kind: 'image',
+      versioned: requested != null && current != null && requested === current,
+    });
+    if (cacheControl) headers['Cache-Control'] = cacheControl;
+  }
   if (isNotModified(req?.headers || {}, { etag: headers.ETag, mtime: stat.mtime })) {
     res.writeHead(304, headers);
     res.end();
