@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node --env-file-if-exists=.env --watch server.js",
-    "start:no-watch": "node --env-file-if-exists=.env server.js",
-    "thumbs": "node --env-file-if-exists=.env scripts/pregenerate-thumbnails.js"
+    "start": "node --watch server.js",
+    "start:no-watch": "node server.js",
+    "thumbs": "node scripts/pregenerate-thumbnails.js"
   }
 }

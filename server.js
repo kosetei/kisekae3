@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import './lib/load-env.js'; // .env を読む (他の lib が env を読む前に実行する)
 import { estimateSleep, noteGenerationFinished } from './lib/sleep-estimate.js';
 import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, generateImage, isMockGenerator, sendWakeOnLan, getDefaultPrompt, getDefaultSeed } from './lib/generator.js';
 import { ensureAndWait, ensureStatus, isEnsureInProgress, launcherConfig, startEnsure } from './lib/comfyui-launcher.js';
@@ -1372,8 +1373,8 @@ function serveFile(res, baseDir, urlPath) {
 }
 
 
-async function serveThumbnail(res, urlPath) {
-  const result = await thumbnails.serve(urlPath);
+async function serveThumbnail(res, urlPath, variant = 'thumb') {
+  const result = await thumbnails.serve(urlPath, variant);
   if (result.error === 'forbidden') return json(res, 403, { error: 'forbidden' });
   if (result.error) return json(res, 404, { error: 'not found' });
   const req = requestOf();
@@ -1548,6 +1549,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname.startsWith('/thumb/')) {
       return await serveThumbnail(res, pathname.slice('/thumb/'.length));
+    }
+    if (pathname.startsWith('/display/')) {
+      return await serveThumbnail(res, pathname.slice('/display/'.length), 'display');
     }
     if (pathname.startsWith('/store/')) {
       return serveFile(res, STORE_DIR, pathname.slice('/store'.length));
