@@ -546,7 +546,7 @@ function sortedCharacterListItems() {
   return items;
 }
 
-// data-src: 画面に近くになったカードからダウンロードする（並列数はブラウザー任せ）
+// data-src: 画面に近くになったカードから、上から順に最大 6 枚同時でダウンロードする
 function characterCardHtml(c) {
   return `
     <a class="card character-card" href="#/char/${esc(c.id)}" data-character-id="${esc(c.id)}" aria-label="${esc(c.name)}">
@@ -557,32 +557,65 @@ function characterCardHtml(c) {
     </a>`;
 }
 
-// 一覧サムネイルの遅延読み込み。画面の 600px 手前から読み始める（「さらに表示」の先読みと同じ幅）
+// 一覧サムネイルの遅延読み込み。画面の 600px 手前から、上から順に最大 6 枚同時で始める
+// (IntersectionObserver の callback 順はブラウザー任せなので、DOM 順に整列してからキューへ入れる)
+function startLazyCardImage(img, done) {
+  const url = img.dataset ? img.dataset.src : null;
+  if (!url || !img.isConnected) {
+    done();
+    return;
+  }
+  delete img.dataset.src;
+  let settled = false;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    done();
+  };
+  img.addEventListener('load', finish, { once: true });
+  img.addEventListener('error', finish, { once: true });
+  img.src = url;
+}
+
+const lazyCardQueue = window.LazyCards
+  ? window.LazyCards.createLazyCardQueue({ load: startLazyCardImage })
+  : null;
+
+function resetLazyCardQueue() {
+  lazyCardQueue?.reset();
+}
+
 let lazyImageObserver = null;
 function lazyImageObserverInstance() {
   if (!lazyImageObserver && 'IntersectionObserver' in window) {
     lazyImageObserver = new IntersectionObserver((entries) => {
+      const batch = [];
       for (const entry of entries) {
         if (!entry.isIntersecting) continue;
         const img = entry.target;
         lazyImageObserver.unobserve(img);
-        if (!img.dataset.src) continue;
-        img.src = img.dataset.src;
-        delete img.dataset.src;
+        if (img.dataset.src) batch.push(img);
+      }
+      if (!batch.length) return;
+      batch.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+      if (lazyCardQueue) {
+        lazyCardQueue.enqueue(batch);
+      } else {
+        // lazy-cards.js が無い環境のフォールバック: 順だけ保って即ダウンロード
+        for (const img of batch) startLazyCardImage(img, () => {});
       }
     }, { rootMargin: '600px 0px' });
   }
   return lazyImageObserver;
 }
 
-// immediate: 詳細から戻ったとき戻り先より上のカードは、高さを確定させるため先に読み込む
+// immediate: 詳細から戻ったとき戻り先より上のカードは、高さを確定させるためキュー不经由で先に読み込む
 function observeLazyCardImages(images, { immediate = false } = {}) {
   const observer = immediate ? null : lazyImageObserverInstance();
   for (const img of images) {
     if (!img?.dataset.src) continue;
     if (!observer) {
-      img.src = img.dataset.src;
-      delete img.dataset.src;
+      startLazyCardImage(img, () => {});
       continue;
     }
     observer.observe(img);
@@ -599,6 +632,7 @@ function resetCharacterList() {
 
 function teardownCharacterList() {
   stopCharacterSlideshow();
+  resetLazyCardQueue();
   characterGridResizeObserver?.disconnect();
   characterGridResizeObserver = null;
   characterListObserver?.disconnect();
@@ -1001,7 +1035,8 @@ function renderCharacterList() {
       characterMasonry = setupCharacterMasonry(grid);
       characterMasonry.addCards([...grid.querySelectorAll('.character-card')]);
     }
-    // 戻り先より上のカード (画面外) は高さを確定させるため先に、残りは画面近くで読み込む
+    // 戻り先より上のカード (画面外) は高さを確定させるため先に、残りは画面近くで上から順に読み込む
+    resetLazyCardQueue();
     const cardImages = [...grid.querySelectorAll('.character-card img[data-src]')];
     observeLazyCardImages(cardImages.slice(0, Math.max(returnIndex, 0)), { immediate: true });
     observeLazyCardImages(cardImages.slice(Math.max(returnIndex, 0)));
@@ -1109,6 +1144,7 @@ function renderClothesPage() {
     button.addEventListener('click', selectCatalogFolder);
   });
   bindClothesSortControls();
+  resetLazyCardQueue();
   observeLazyCardImages([...app.querySelectorAll('.grid.small img[data-src]')]);
 }
 
