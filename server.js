@@ -1377,13 +1377,14 @@ async function serveThumbnail(res, urlPath) {
   } catch {
     return json(res, 404, { error: 'not found' });
   }
-  // 成功時はサムネイル、フォールバック時は元画像の mtime/size で ETag を付ける
+  // 成功時はサムネイル、フォールバック時は元画像の mtime/size で ETag を付ける。
+  // 成功時は max-age を付けずブラウザーに任せる（/store/ と同じ）。失敗時だけ no-store。
   const headers = {
     'Content-Type': result.mime,
-    'Cache-Control': result.fallback ? 'no-store' : 'public, max-age=86400',
     ETag: fileEtag(stat),
     'Last-Modified': stat.mtime.toUTCString(),
   };
+  if (result.fallback) headers['Cache-Control'] = 'no-store';
   if (isNotModified(req?.headers || {}, { etag: headers.ETag, mtime: stat.mtime })) {
     res.writeHead(304, headers);
     res.end();

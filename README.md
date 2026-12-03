@@ -30,7 +30,7 @@ Windowsファイアウォールで許可を求められた場合は、プライ�
 - `index.html` は `Cache-Control: no-cache` です。中の JS/CSS には `?v=<mtime>-<size>` を付けます。この値が今のファイルと一致するときだけ長期キャッシュ（`max-age` 1 年、`immutable`）にします。`?v` が無い、または一致しない要求は `no-cache` と ETag で再検証します。こうすると、デプロイ後に古い JS が残りにくく、再訪では JS/CSS を再ダウンロードしなくて済みます
 - JS/CSS には ETag と `Last-Modified` が付き、条件付きリクエストには 304 を返します
 - `GET /api/catalog` も `no-cache` です。ETag はカタログの fingerprint（ディレクトリの mtime と、キャラ・服画像の mtime）から作り、変わっていなければ 304 を返します（本文の作り直しはしません）。未生成の服の空配列は JSON から省きます。カタログ内の画像 URL には `?v=<mtime>-<size>` が付きます。同じ名前のファイルを差し替えたときは、この値が変わるので再読み込みですぐ新しい画像が出ます
-- `/store/` のフルサイズ画像には ETag と `Last-Modified` を付け、変わっていなければ 304 を返します。保存期間（`max-age`）は指定しません。画像は圧縮しません。`Range` 要求には 206 で部分を返します。`/thumb/` の縮小画像はこれまでどおり成功時 `max-age=86400`（失敗時は `no-store`）で、ETag と Last-Modified があり未変更なら 304 です
+- `/store/` のフルサイズ画像には ETag と `Last-Modified` を付け、変わっていなければ 304 を返します。保存期間（`max-age`）は指定しません。画像は圧縮しません。`Range` 要求には 206 で部分を返します。`/thumb/` の縮小画像も、成功時は `/store/` と同じく `max-age` を付けず、ETag と Last-Modified があり未変更なら 304 です。変換失敗時（元画像を返すとき）だけ `no-store` です
 - 画面では、スクリプト到着後すぐにナビとスケルトンを出します。`/api/catalog`・`/api/config`・`/api/prompt-settings` は並列に取り、一覧はカタログが届いた時点で描画します（プロンプト設定はキャラ画面で使います）。スクリプトタグには `defer` を付けてあり、実行順は HTML に書いた順です
 
 ## データ構成（すべてフォルダの中身から自動でカタログ化）
@@ -69,7 +69,7 @@ store/
 API:
 
 - `GET /api/catalog` — キャラ・服・生成済みマップ。`Cache-Control: no-cache`。fingerprint 由来の ETag があり、未変更なら 304。未生成の服キーは省略
-- `GET /thumb/<characters|clothes|generated>/...` — 一覧用の縮小 WebP。成功時は `Cache-Control: public, max-age=86400`、変換失敗時は `no-store`。ETag と Last-Modified があり、未変更なら 304
+- `GET /thumb/<characters|clothes|generated>/...` — 一覧用の縮小 WebP。成功時は `/store/` と同じく ETag と Last-Modified（未変更なら 304）で、`max-age` は付けない。変換失敗時は `no-store`
 - `GET /store/...` — フルサイズ画像。ETag と Last-Modified があり、未変更なら 304。`max-age` は付けない。カタログが返す URL には `?v=` が付く
 - `POST /api/catalog-group {type, group}` — キャラまたは服のフォルダを作成
 - `PUT /api/catalog-group {type, group, newGroup}` — フォルダ名を変更

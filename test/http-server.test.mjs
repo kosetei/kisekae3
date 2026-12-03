@@ -315,13 +315,15 @@ test('/store/ 画像は ETag と 304 があり、max-age は付けず、gzip し
 
   const thumb = await request(ctx.port, '/thumb/characters/chara1.jpg');
   assert.equal(thumb.status, 200);
-  assert.match(String(thumb.headers['cache-control'] || ''), /max-age=86400/);
+  const thumbCache = thumb.headers['cache-control'];
+  assert.equal(thumbCache == null || !/max-age/i.test(thumbCache), true);
 });
 
-test('/thumb/ は成功時 max-age=86400 のまま ETag と 304 があり、フォールバックは no-store', async () => {
+test('/thumb/ は成功時 max-age を付けず ETag と 304 があり、フォールバックは no-store', async () => {
   const first = await request(ctx.port, '/thumb/characters/chara1.jpg');
   assert.equal(first.status, 200);
-  assert.match(String(first.headers['cache-control'] || ''), /max-age=86400/);
+  const cacheControl = first.headers['cache-control'];
+  assert.equal(cacheControl == null || !/max-age/i.test(cacheControl), true);
   assert.ok(first.headers.etag);
   assert.ok(first.headers['last-modified']);
   assert.equal(first.headers['content-encoding'], undefined);
@@ -332,7 +334,8 @@ test('/thumb/ は成功時 max-age=86400 のまま ETag と 304 があり、フ�
   });
   assert.equal(again.status, 304);
   assert.equal(again.headers.etag, first.headers.etag);
-  assert.match(String(again.headers['cache-control'] || ''), /max-age=86400/);
+  const againCache = again.headers['cache-control'];
+  assert.equal(againCache == null || !/max-age/i.test(againCache), true);
   assert.equal(again.body.length, 0);
 
   const broken = path.join(ctx.store, 'clothes', 'broken.jpg');
