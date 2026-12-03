@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import './lib/load-env.js'; // .env を読む (他の lib が env を読む前に実行する)
 import { estimateSleep, noteGenerationFinished } from './lib/sleep-estimate.js';
 import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, generateImage, isMockGenerator, sendWakeOnLan, getDefaultPrompt, getDefaultSeed } from './lib/generator.js';
 import { ensureAndWait, ensureStatus, isEnsureInProgress, launcherConfig, startEnsure } from './lib/comfyui-launcher.js';

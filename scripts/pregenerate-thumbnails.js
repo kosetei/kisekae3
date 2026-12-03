@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import '../lib/load-env.js'; // .env を読む (Node 18 互換)
 import { createThumbnailer, thumbnailConfig } from '../lib/thumbnails.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
