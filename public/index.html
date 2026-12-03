@@ -11,6 +11,10 @@
       : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
   </script>
   <link rel="stylesheet" href="/style.css" />
+  <script src="/outfit-swipe.js" defer></script>
+  <script src="/character-slideshow.js" defer></script>
+  <script src="/clothes-sort.js" defer></script>
+  <script src="/app.js" defer></script>
 </head>
 <body>
   <header>
@@ -21,9 +25,5 @@
     <button id="theme-toggle" class="theme-toggle" type="button" aria-label="ダークモードに切り替え" aria-pressed="false">🌙 ダークモード</button>
   </header>
   <main id="app"></main>
-  <script src="/outfit-swipe.js"></script>
-  <script src="/character-slideshow.js"></script>
-  <script src="/clothes-sort.js"></script>
-  <script src="/app.js"></script>
 </body>
 </html>

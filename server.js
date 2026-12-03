@@ -10,6 +10,21 @@ import { ensureAndWait, ensureStatus, isEnsureInProgress, launcherConfig, startE
 import { extendPcSleep, readPcSleep } from './lib/pc-power.js';
 import { createLeaseSession, GpuBusyError } from './lib/gpu-lease.js';
 import { createThumbnailer, thumbnailConfig } from './lib/thumbnails.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  applyAssetVersions,
+  assetKindFromMime,
+  assetVersionFromStat,
+  createGzipCache,
+  fileEtag,
+  fingerprintEtag,
+  gzipBuffer,
+  isNotModified,
+  negotiateEncoding,
+  requestAssetVersion,
+  shouldCompress,
+  staticCacheControl,
+} from './lib/http-send.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -29,6 +44,15 @@ const thumbnails = createThumbnailer({
   storeDir: STORE_DIR,
   ...thumbnailConfig(),
 });
+const requestContext = new AsyncLocalStorage();
+const gzipCache = createGzipCache();
+const PUBLIC_ASSET_PATHS = [
+  '/style.css',
+  '/outfit-swipe.js',
+  '/character-slideshow.js',
+  '/clothes-sort.js',
+  '/app.js',
+];
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'heic', 'heif']);
 const MIME = {
@@ -416,7 +440,7 @@ function scanCatalog() {
       for (const variantId of variantIds) {
         for (const image of index.get(variantId) ?? []) seen.set(image.file, image);
       }
-      generated[dress.id] = [...seen.values()]
+      const versions = [...seen.values()]
         .sort((a, b) => Number(b.file === primaryFile) - Number(a.file === primaryFile)
           || b.createdAt.localeCompare(a.createdAt))
         .map(({ file, createdAt }) => ({
@@ -425,6 +449,8 @@ function scanCatalog() {
           createdAt,
           primary: file === primaryFile,
         }));
+      // 未生成の服はキーごと省略する（クライアントは欠落を空配列として扱う）
+      if (versions.length) generated[dress.id] = versions;
     }
 
     const item = metadata.characters[id] ?? {};
@@ -1103,19 +1129,177 @@ function handleDeleteCatalogGroup(res, body) {
 // HTTP plumbing
 // ---------------------------------------------------------------------------
 
-function json(res, code, obj) {
-  const buf = Buffer.from(JSON.stringify(obj), 'utf8');
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(buf);
+function requestOf() {
+  return requestContext.getStore()?.req;
+}
+
+function send(res, code, headers, body) {
+  if (body && !headers['Content-Length']) headers['Content-Length'] = body.length;
+  res.writeHead(code, headers);
+  res.end(body);
+}
+
+function json(res, code, obj, extraHeaders = {}) {
+  const req = requestOf();
+  const raw = Buffer.from(JSON.stringify(obj), 'utf8');
+  const mime = 'application/json; charset=utf-8';
+  const compress = shouldCompress({
+    mime,
+    length: raw.length,
+    acceptEncoding: req?.headers['accept-encoding'],
+    range: req?.headers.range,
+  });
+  const body = compress ? gzipBuffer(raw) : raw;
+  const headers = {
+    'Content-Type': mime,
+    Vary: 'Accept-Encoding',
+    ...extraHeaders,
+  };
+  if (compress) headers['Content-Encoding'] = 'gzip';
+  send(res, code, headers, body);
+}
+
+function sendCatalog(res) {
+  const req = requestOf();
+  const fingerprint = catalogFingerprint();
+  // カタログは 304 を stringify なしで返すため、gzip 受理時はサイズに関わらず同じ ETag を使う
+  const encoding = negotiateEncoding(req?.headers['accept-encoding'] || '');
+  const etag = fingerprintEtag(fingerprint, encoding);
+  const baseHeaders = {
+    'Cache-Control': 'no-cache',
+    ETag: etag,
+    Vary: 'Accept-Encoding',
+  };
+  if (isNotModified(req?.headers || {}, { etag })) {
+    res.writeHead(304, baseHeaders);
+    res.end();
+    return;
+  }
+  const raw = Buffer.from(JSON.stringify(scanCatalog()), 'utf8');
+  const body = encoding === 'gzip' ? gzipBuffer(raw) : raw;
+  const headers = {
+    ...baseHeaders,
+    'Content-Type': 'application/json; charset=utf-8',
+  };
+  if (encoding === 'gzip') headers['Content-Encoding'] = 'gzip';
+  send(res, 200, headers, body);
+}
+
+function publicAssetVersions() {
+  const versions = {};
+  for (const assetPath of PUBLIC_ASSET_PATHS) {
+    try {
+      versions[assetPath] = assetVersionFromStat(fs.statSync(path.join(PUBLIC_DIR, assetPath.slice(1))));
+    } catch {
+      // 欠けていても HTML はそのまま出す
+    }
+  }
+  return versions;
+}
+
+function serveIndex(res) {
+  const req = requestOf();
+  const indexPath = path.join(PUBLIC_DIR, 'index.html');
+  let stat;
+  try {
+    stat = fs.statSync(indexPath);
+    if (!stat.isFile()) throw new Error('not found');
+  } catch {
+    return json(res, 404, { error: 'not found' });
+  }
+  const versions = publicAssetVersions();
+  const html = applyAssetVersions(fs.readFileSync(indexPath, 'utf8'), versions);
+  const raw = Buffer.from(html, 'utf8');
+  let latestMs = stat.mtimeMs;
+  for (const assetPath of PUBLIC_ASSET_PATHS) {
+    try {
+      latestMs = Math.max(latestMs, fs.statSync(path.join(PUBLIC_DIR, assetPath.slice(1))).mtimeMs);
+    } catch {
+      // ないファイルは無視
+    }
+  }
+  const latest = new Date(latestMs);
+  const compress = shouldCompress({
+    mime: MIME['.html'],
+    length: raw.length,
+    acceptEncoding: req?.headers['accept-encoding'],
+    range: req?.headers.range,
+  });
+  const encoding = compress ? 'gzip' : null;
+  const etag = fingerprintEtag(`index:${stat.mtimeMs}:${stat.size}:${JSON.stringify(versions)}:${raw.length}`, encoding);
+  const headers = {
+    'Content-Type': MIME['.html'],
+    'Cache-Control': staticCacheControl({ kind: 'html' }),
+    ETag: etag,
+    'Last-Modified': latest.toUTCString(),
+    Vary: 'Accept-Encoding',
+  };
+  if (isNotModified(req?.headers || {}, { etag, mtime: latest })) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  const cacheKey = gzipCache.key(indexPath, latestMs, raw.length);
+  let body = raw;
+  if (compress) {
+    body = gzipCache.get(cacheKey) || gzipCache.set(cacheKey, gzipBuffer(raw));
+    headers['Content-Encoding'] = 'gzip';
+  }
+  send(res, 200, headers, body);
 }
 
 function serveFile(res, baseDir, urlPath) {
+  const req = requestOf();
   const target = path.resolve(baseDir, '.' + urlPath);
   if (!target.startsWith(path.resolve(baseDir))) return json(res, 403, { error: 'forbidden' });
-  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return json(res, 404, { error: 'not found' });
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(target).toLowerCase()] ?? 'application/octet-stream' });
+  let stat;
+  try {
+    stat = fs.statSync(target);
+  } catch {
+    return json(res, 404, { error: 'not found' });
+  }
+  if (!stat.isFile()) return json(res, 404, { error: 'not found' });
+
+  const mime = MIME[path.extname(target).toLowerCase()] ?? 'application/octet-stream';
+  const kind = assetKindFromMime(mime);
+  const compress = shouldCompress({
+    mime,
+    length: stat.size,
+    acceptEncoding: req?.headers['accept-encoding'],
+    range: req?.headers.range,
+  });
+  const encoding = compress ? 'gzip' : null;
+  const cacheable = kind === 'js' || kind === 'css' || kind === 'html';
+  const headers = { 'Content-Type': mime };
+  if (cacheable) {
+    const requested = requestAssetVersion(req ? new URL(req.url, 'http://localhost') : '');
+    const current = assetVersionFromStat(stat);
+    const versioned = (kind === 'js' || kind === 'css') && requested != null && requested === current;
+    headers.ETag = fileEtag(stat, encoding);
+    headers['Last-Modified'] = stat.mtime.toUTCString();
+    headers.Vary = 'Accept-Encoding';
+    const cacheControl = staticCacheControl({ kind, versioned });
+    if (cacheControl) headers['Cache-Control'] = cacheControl;
+    if (isNotModified(req?.headers || {}, { etag: headers.ETag, mtime: stat.mtime })) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+  }
+
+  if (compress) {
+    const cacheKey = gzipCache.key(target, stat.mtimeMs, stat.size);
+    const body = gzipCache.get(cacheKey) || gzipCache.set(cacheKey, gzipBuffer(fs.readFileSync(target)));
+    headers['Content-Encoding'] = 'gzip';
+    send(res, 200, headers, body);
+    return;
+  }
+
+  if (cacheable) headers['Content-Length'] = stat.size;
+  res.writeHead(200, headers);
   fs.createReadStream(target).pipe(res);
 }
+
 
 async function serveThumbnail(res, urlPath) {
   const result = await thumbnails.serve(urlPath);
@@ -1158,12 +1342,13 @@ function readBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
+  await requestContext.run({ req, res }, async () => {
   const url = new URL(req.url, 'http://localhost');
   const pathname = decodeURIComponent(url.pathname);
 
   try {
     if (pathname === '/api/catalog' && req.method === 'GET') {
-      return json(res, 200, scanCatalog());
+      return sendCatalog(res);
     }
     if (pathname === '/api/catalog-item' && req.method === 'PUT') {
       return handleCatalogItem(res, await readBody(req));
@@ -1266,13 +1451,14 @@ const server = http.createServer(async (req, res) => {
     if (pathname.startsWith('/store/')) {
       return serveFile(res, STORE_DIR, pathname.slice('/store'.length));
     }
-    if (pathname === '/') {
-      return serveFile(res, PUBLIC_DIR, '/index.html');
+    if (pathname === '/' || pathname === '/index.html') {
+      return serveIndex(res);
     }
     return serveFile(res, PUBLIC_DIR, pathname);
   } catch (e) {
     return json(res, e.statusCode ?? 500, { error: e.message });
   }
+  });
 });
 
 server.listen(PORT, '0.0.0.0', () => {

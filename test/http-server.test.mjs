@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+const TINY_JPEG = Buffer.from(
+  'ffd8ffe000104a46494600010100000100010000ffdb004300100b0c0e0c0a100e0d0e1211101318281a181616183123251e283a333d3c3933383740485c4e404457453738506d51575f626768673e4d71797064785c656763ffc0000b080001000101011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda00080001000100003f00fb2e9e003fffd9',
+  'hex',
+);
+
+function copyTree(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const from = path.join(src, entry.name);
+    const to = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyTree(from, to);
+    else fs.copyFileSync(from, to);
+  }
+}
+
+function request(port, urlPath, { method = 'GET', headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: urlPath,
+      method,
+      headers,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+        });
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function decoded(res) {
+  const encoding = res.headers['content-encoding'];
+  if (encoding === 'gzip') return zlib.gunzipSync(res.body);
+  return res.body;
+}
+
+async function startServer() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kisekae3-http-'));
+  copyTree(path.join(ROOT, 'lib'), path.join(root, 'lib'));
+  copyTree(path.join(ROOT, 'public'), path.join(root, 'public'));
+  fs.copyFileSync(path.join(ROOT, 'server.js'), path.join(root, 'server.js'));
+  fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(root, 'package.json'));
+
+  const store = path.join(root, 'store');
+  fs.mkdirSync(path.join(store, 'characters'), { recursive: true });
+  fs.mkdirSync(path.join(store, 'clothes'), { recursive: true });
+  fs.mkdirSync(path.join(store, 'generated', 'chara1'), { recursive: true });
+  fs.writeFileSync(path.join(store, 'characters', 'chara1.jpg'), TINY_JPEG);
+  fs.writeFileSync(path.join(store, 'clothes', 'd1.jpg'), TINY_JPEG);
+  fs.writeFileSync(path.join(store, 'clothes', 'd2.jpg'), TINY_JPEG);
+  fs.writeFileSync(
+    path.join(store, 'generated', 'chara1', 'd1__2026-12-01T00-00-00-000-abcd1234.png'),
+    TINY_JPEG,
+  );
+
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const child = spawn('node', ['server.js'], {
+    cwd: root,
+    env: { ...process.env, PORT: String(port), GENERATOR: 'mock' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  const started = Date.now();
+  while (Date.now() - started < 8000) {
+    if (child.exitCode != null) {
+      throw new Error(`server exited early: ${output}`);
+    }
+    try {
+      const res = await request(port, '/');
+      if (res.status) {
+        return { root, port, child, store, output: () => output };
+      }
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  child.kill('SIGTERM');
+  throw new Error(`server did not start: ${output}`);
+}
+
+function stopServer(ctx) {
+  return new Promise((resolve) => {
+    if (!ctx?.child || ctx.child.exitCode != null) {
+      if (ctx?.root) fs.rmSync(ctx.root, { recursive: true, force: true });
+      resolve();
+      return;
+    }
+    ctx.child.on('exit', () => {
+      fs.rmSync(ctx.root, { recursive: true, force: true });
+      resolve();
+    });
+    ctx.child.kill('SIGTERM');
+    setTimeout(() => {
+      if (ctx.child.exitCode == null) ctx.child.kill('SIGKILL');
+    }, 2000).unref();
+  });
+}
+
+let ctx;
+
+test('before: start isolated server', async () => {
+  ctx = await startServer();
+});
+
+test('HTML/JS/CSS/JSON は gzip され、Vary: Accept-Encoding が付く', async () => {
+  for (const urlPath of ['/', '/style.css', '/app.js', '/api/catalog']) {
+    const res = await request(ctx.port, urlPath, { headers: { 'accept-encoding': 'gzip' } });
+    assert.equal(res.status, 200, urlPath);
+    assert.equal(res.headers['content-encoding'], 'gzip', urlPath);
+    assert.match(String(res.headers.vary || ''), /accept-encoding/i, urlPath);
+    const body = decoded(res);
+    assert.ok(body.length > 0, urlPath);
+    assert.ok(res.body.length < body.length || body.length < 256, urlPath);
+    if (urlPath === '/api/catalog') {
+      const catalog = JSON.parse(body.toString('utf8'));
+      const generated = catalog.characters[0].generated;
+      assert.ok(Array.isArray(generated.d1));
+      assert.equal(generated.d1.length, 1);
+      assert.equal(generated.d2, undefined);
+      assert.equal('d2' in generated, false);
+    }
+    if (urlPath === '/') {
+      const html = body.toString('utf8');
+      assert.match(html, /src="\/app\.js\?v=[^"]+"/);
+      assert.match(html, /href="\/style\.css\?v=[^"]+"/);
+      assert.match(html, /src="\/outfit-swipe\.js\?v=[^"]+"\s+defer/);
+      assert.match(html, /src="\/character-slideshow\.js\?v=[^"]+"\s+defer/);
+      assert.match(html, /src="\/clothes-sort\.js\?v=[^"]+"\s+defer/);
+      assert.match(html, /src="\/app\.js\?v=[^"]+"\s+defer/);
+    }
+  }
+});
+
+test('gzip を受け付けないときは生のまま送る', async () => {
+  const res = await request(ctx.port, '/app.js');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers['content-encoding'], undefined);
+  assert.match(res.body.toString('utf8'), /function /);
+});
+
+test('画像と /thumb/ は圧縮しない', async () => {
+  const headers = { 'accept-encoding': 'gzip' };
+  const original = await request(ctx.port, '/store/characters/chara1.jpg', { headers });
+  assert.equal(original.status, 200);
+  assert.equal(original.headers['content-encoding'], undefined);
+  assert.match(original.headers['content-type'], /image\/jpeg/);
+  assert.equal(original.body.equals(TINY_JPEG), true);
+
+  const thumb = await request(ctx.port, '/thumb/characters/chara1.jpg', { headers });
+  assert.equal(thumb.status, 200);
+  assert.equal(thumb.headers['content-encoding'], undefined);
+  assert.match(thumb.headers['content-type'], /^image\//);
+});
+
+test('小さい JSON は gzip しない', async () => {
+  const res = await request(ctx.port, '/api/missing-route-for-tiny', {
+    headers: { 'accept-encoding': 'gzip' },
+  });
+  assert.equal(res.status, 404);
+  assert.equal(res.headers['content-encoding'], undefined);
+  assert.match(String(res.headers.vary || ''), /accept-encoding/i);
+  const body = JSON.parse(res.body.toString('utf8'));
+  assert.equal(body.error, 'not found');
+  assert.ok(res.body.length < 256);
+});
+
+test('JS/CSS は ETag と Last-Modified があり、再検証で 304 になる', async () => {
+  const first = await request(ctx.port, '/app.js', { headers: { 'accept-encoding': 'gzip' } });
+  assert.equal(first.status, 200);
+  assert.ok(first.headers.etag);
+  assert.ok(first.headers['last-modified']);
+  assert.equal(first.headers['cache-control'], 'no-cache');
+
+  const again = await request(ctx.port, '/app.js', {
+    headers: {
+      'accept-encoding': 'gzip',
+      'if-none-match': first.headers.etag,
+    },
+  });
+  assert.equal(again.status, 304);
+  assert.equal(again.headers.etag, first.headers.etag);
+  assert.equal(again.body.length, 0);
+
+  const byDate = await request(ctx.port, '/style.css', {
+    headers: { 'if-modified-since': first.headers['last-modified'] },
+  });
+  // style.css も public なので Last-Modified がある。同じ時刻なら 304
+  const css = await request(ctx.port, '/style.css');
+  const ims = await request(ctx.port, '/style.css', {
+    headers: { 'if-modified-since': css.headers['last-modified'] },
+  });
+  assert.equal(ims.status, 304);
+  void byDate;
+});
+
+test('index.html は no-cache。バージョン一致の JS は長期キャッシュ、不一致は再検証', async () => {
+  const page = await request(ctx.port, '/', { headers: { 'accept-encoding': 'gzip' } });
+  assert.equal(page.headers['cache-control'], 'no-cache');
+  assert.ok(page.headers.etag);
+  const html = decoded(page).toString('utf8');
+  const match = html.match(/src="(\/app\.js\?v=[^"]+)"/);
+  assert.ok(match, html);
+  const versioned = match[1];
+  const currentV = new URL(versioned, 'http://localhost').searchParams.get('v');
+
+  const cached = await request(ctx.port, versioned, { headers: { 'accept-encoding': 'gzip' } });
+  assert.equal(cached.status, 200);
+  assert.equal(cached.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.ok(cached.headers.etag);
+
+  const stale = await request(ctx.port, '/app.js?v=not-the-current-version', {
+    headers: { 'accept-encoding': 'gzip' },
+  });
+  assert.equal(stale.status, 200);
+  assert.equal(stale.headers['cache-control'], 'no-cache');
+  assert.equal(zlib.gunzipSync(stale.body).equals(zlib.gunzipSync(cached.body)), true);
+  assert.equal(currentV, requestVersionFromIndex(html));
+
+  const again = await request(ctx.port, '/', {
+    headers: {
+      'accept-encoding': 'gzip',
+      'if-none-match': page.headers.etag,
+    },
+  });
+  assert.equal(again.status, 304);
+});
+
+function requestVersionFromIndex(html) {
+  const match = html.match(/src="\/app\.js\?v=([^"]+)"/);
+  return match ? match[1] : null;
+}
+
+test('/api/catalog は fingerprint の ETag と 304、Cache-Control は no-cache', async () => {
+  const first = await request(ctx.port, '/api/catalog', { headers: { 'accept-encoding': 'gzip' } });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers['cache-control'], 'no-cache');
+  assert.ok(first.headers.etag);
+  assert.match(String(first.headers.vary || ''), /accept-encoding/i);
+
+  const again = await request(ctx.port, '/api/catalog', {
+    headers: {
+      'accept-encoding': 'gzip',
+      'if-none-match': first.headers.etag,
+    },
+  });
+  assert.equal(again.status, 304);
+  assert.equal(again.headers.etag, first.headers.etag);
+  assert.equal(again.body.length, 0);
+
+  const plain = await request(ctx.port, '/api/catalog');
+  assert.notEqual(plain.headers.etag, first.headers.etag);
+  const plainAgain = await request(ctx.port, '/api/catalog', {
+    headers: { 'if-none-match': plain.headers.etag },
+  });
+  assert.equal(plainAgain.status, 304);
+
+  fs.writeFileSync(
+    path.join(ctx.store, 'generated', 'chara1', 'd2__2026-12-01T00-00-00-000-ffff9999.png'),
+    TINY_JPEG,
+  );
+  const updated = await request(ctx.port, '/api/catalog', { headers: { 'accept-encoding': 'gzip' } });
+  assert.equal(updated.status, 200);
+  assert.notEqual(updated.headers.etag, first.headers.etag);
+  const catalog = JSON.parse(decoded(updated).toString('utf8'));
+  assert.equal(catalog.characters[0].generated.d2.length, 1);
+});
+
+test('after: stop server', async () => {
+  await stopServer(ctx);
+});
