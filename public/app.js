@@ -2026,6 +2026,8 @@ function transitionStageImage(src, alt, options = {}) {
     window.setTimeout(finishTransition, durationMs + 100);
   };
 
+  // /display/ の WebP は非プログレッシブなので、ここでの重ね表示は上から徐々に描くためではなく、
+  // 遅い回線で読み込み完了まで古い画像を残すため。
   const startProgressive = () => {
     if (!isCurrent() || !next.isConnected) return;
     next.style.transitionDuration = '0s';
