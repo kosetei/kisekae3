@@ -54,6 +54,7 @@ const PUBLIC_ASSET_PATHS = [
   '/outfit-swipe.js',
   '/character-slideshow.js',
   '/clothes-sort.js',
+  '/prefetch-queue.js',
   '/app.js',
 ];
 

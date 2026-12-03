@@ -37,6 +37,61 @@ const CHARACTER_PAGE_SIZE = 30;
 const CHARACTER_LIST_STORAGE_KEY = 'kisekae3-character-list';
 const savedCharacterList = loadCharacterListState();
 
+// 一覧サムネイル・キャラ画面画像のダウンロードキュー。枠数は回線速度にあわせる（4G=4 … 2G=1）
+const imageThroughput = window.PrefetchQueue ? window.PrefetchQueue.createThroughputEstimator() : null;
+function networkConnection() {
+  return navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
+}
+function imageDownloadConcurrency() {
+  const PQ = window.PrefetchQueue;
+  if (!PQ) return null;
+  const estimates = [
+    PQ.concurrencyFromConnection(networkConnection()),
+    imageThroughput ? imageThroughput.concurrency() : null,
+  ].filter((n) => Number.isFinite(n));
+  return estimates.length ? Math.min(...estimates) : PQ.DEFAULT_CONCURRENCY;
+}
+const imageQueue = window.PrefetchQueue
+  ? window.PrefetchQueue.createPrefetchQueue({
+      concurrency: imageDownloadConcurrency,
+      createImage: () => new Image(),
+    })
+  : null;
+function queueImage(url, opts = {}) {
+  if (!imageQueue) {
+    // prefetch-queue.js が無い環境のフォールバック: 従来どおり即ダウンロード
+    if (opts.img) opts.img.src = url;
+    else {
+      const image = new Image();
+      image.src = url;
+    }
+    if (opts.onStart) opts.onStart();
+    return Promise.resolve(false);
+  }
+  return imageQueue.request(url, opts);
+}
+if (imageQueue) {
+  networkConnection()?.addEventListener?.('change', () => imageQueue.refresh());
+  if (window.PerformanceObserver) {
+    try {
+      const throughputObserver = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          if (entry.initiatorType !== 'img' || !/\/(store|thumb)\//.test(entry.name)) continue;
+          const added = imageThroughput?.addSample({
+            bytes: entry.transferSize || entry.encodedBodySize,
+            durationMs: entry.responseEnd - entry.responseStart,
+          });
+          // 回線が速くなったときは待っている画像のダウンロードを始める
+          if (added) imageQueue.refresh();
+        }
+      });
+      throughputObserver.observe({ type: 'resource', buffered: true });
+    } catch {
+      // resource タイミングを観測できないブラウザーでは実測なしのまま (connection 情報だけで動く)
+    }
+  }
+}
+
 const state = {
   catalog: null,
   settingsReady: false,
@@ -542,15 +597,68 @@ function sortedCharacterListItems() {
   return items;
 }
 
-// eager: 詳細から戻ったとき、戻り先より上のカードは先に読み込んで高さを確定させる
-function characterCardHtml(c, { eager = false } = {}) {
+// eager なカード (詳細から戻ったとき戻り先より上) は画面外でも先に読み込ませて高さを確定させる
+// data-src: 画面近くになるまでダウンロードしない。並列数はキューが決める
+function characterCardHtml(c) {
   return `
     <a class="card character-card" href="#/char/${esc(c.id)}" data-character-id="${esc(c.id)}" aria-label="${esc(c.name)}">
-      ${c.iconUrl ? `<span class="character-card-media"><img src="${esc(window.CharacterSlideshow ? window.CharacterSlideshow.listDisplayUrl(c.iconUrl) : c.iconUrl)}" alt="" loading="${eager ? 'eager' : 'lazy'}" /></span>` : '<div class="noimg">No icon</div>'}
+      ${c.iconUrl ? `<span class="character-card-media"><img data-src="${esc(window.CharacterSlideshow ? window.CharacterSlideshow.listDisplayUrl(c.iconUrl) : c.iconUrl)}" alt="" /></span>` : '<div class="noimg">No icon</div>'}
       <div class="meta">
         <span class="count">${generatedCount(c)} / ${state.catalog.clothes.length} 生成済み</span>
       </div>
     </a>`;
+}
+
+let queuedImageObserver = null;
+
+function queueCardImage(img, priority = 'soon') {
+  const url = img.dataset.src;
+  if (!url) return;
+  delete img.dataset.src;
+  img.dataset.qtries = String(Number(img.dataset.qtries || 0) + 1);
+  queueImage(url, { priority, tag: 'card', img }).then((ok) => {
+    if (ok) return;
+    // 取り消しや低速回線での先読み省略で始まらなかったとき、カードが残っていればやり直す（高々2回）
+    const tries = Number(img.dataset.qtries || 0);
+    if (img.isConnected && !img.getAttribute('src') && tries < 2) {
+      img.dataset.src = url;
+      observeQueuedCardImages([img]);
+    }
+  });
+}
+
+// 回線が速いほど先読み幅を広げる。遅い回線では画面のすぐそこまでしか先に頼まない
+function queueLookaheadPx() {
+  const limit = imageQueue ? imageQueue.concurrency() : 3;
+  if (limit >= 4) return 600;
+  if (limit >= 2) return 300;
+  return 120;
+}
+
+function resetQueuedImageObserver() {
+  queuedImageObserver?.disconnect();
+  queuedImageObserver = null;
+}
+
+// 一覧のサムネイルは画面に近くなくなった順に、上から、枠数の分だけ並列でダウンロードする
+function observeQueuedCardImages(images, { immediate = false, priority = 'soon' } = {}) {
+  for (const img of images) {
+    if (!img?.dataset.src) continue;
+    if (immediate || !('IntersectionObserver' in window)) {
+      queueCardImage(img, priority);
+      continue;
+    }
+    if (!queuedImageObserver) {
+      queuedImageObserver = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          queuedImageObserver.unobserve(entry.target);
+          queueCardImage(entry.target);
+        }
+      }, { rootMargin: `${queueLookaheadPx()}px 0px` });
+    }
+    queuedImageObserver.observe(img);
+  }
 }
 
 // 並び替え・画像表示・フォルダを変えたときだけ呼ぶ。1 batch に戻して先頭から描き直す
@@ -563,6 +671,8 @@ function resetCharacterList() {
 
 function teardownCharacterList() {
   stopCharacterSlideshow();
+  resetQueuedImageObserver();
+  imageQueue?.cancelPending({ tag: 'card' });
   characterGridResizeObserver?.disconnect();
   characterGridResizeObserver = null;
   characterListObserver?.disconnect();
@@ -705,6 +815,7 @@ function loadMoreCharacters({ focus = false } = {}) {
   const newCards = [...view.grid.querySelectorAll('.character-card')].slice(start);
   characterMasonry?.addCards(newCards);
   observeSlideshowCards(newCards);
+  observeQueuedCardImages(newCards.map((card) => card.querySelector('img')));
   updateCharacterLoadMore({ announce: true });
   persistCharacterListState();
   if (focus) newCards[0]?.focus();
@@ -832,7 +943,7 @@ function fadeCharacterCardImage(card, nextUrl) {
       setTimeout(finish, fadeMs + 300);
     };
     media.appendChild(next);
-    next.src = nextUrl;
+    queueImage(nextUrl, { priority: 'soon', tag: 'slideshow', img: next });
     if (window.ImageSwitch) {
       window.ImageSwitch.whenImageReady(next, reveal, () => settle(false));
     } else {
@@ -849,6 +960,7 @@ function stopCharacterSlideshow() {
   characterSlideshowObserver?.disconnect();
   characterSlideshowObserver = null;
   characterSlideshowVisible = new Set();
+  imageQueue?.cancelPending({ tag: 'slideshow' });
   document.removeEventListener('visibilitychange', onSlideshowVisibility);
   const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
   connection?.removeEventListener?.('change', onSlideshowConnection);
@@ -913,7 +1025,7 @@ function renderCharacterList() {
   }
   state.characterLoadedCount = Math.max(CHARACTER_PAGE_SIZE, state.characterLoadedCount || 0);
   const cards = items.slice(0, state.characterLoadedCount)
-    .map((c, index) => characterCardHtml(c, { eager: index < returnIndex }))
+    .map((c) => characterCardHtml(c))
     .join('');
   const characterListControls = showList && items.length
     ? `<div class="character-list-toolbar">
@@ -964,6 +1076,11 @@ function renderCharacterList() {
       characterMasonry = setupCharacterMasonry(grid);
       characterMasonry.addCards([...grid.querySelectorAll('.character-card')]);
     }
+    // 戻り先より上のカード (画面外) は先読み扱いでキューへ入れ、画面のカードを優先させる。
+    // 残りは画面に近くになった順に読み込む
+    const cardImages = [...grid.querySelectorAll('.character-card img[data-src]')];
+    observeQueuedCardImages(cardImages.slice(0, Math.max(returnIndex, 0)), { immediate: true, priority: 'later' });
+    observeQueuedCardImages(cardImages.slice(Math.max(returnIndex, 0)));
     updateCharacterLoadMore();
     characterListView.button.addEventListener('click', () => loadMoreCharacters({ focus: true }));
     if ('IntersectionObserver' in window) {
@@ -1050,7 +1167,7 @@ function renderClothesPage() {
     ? []
     : sortVisibleClothes(clothesFolders.find(([group]) => group === state.catalogFolders.clothes)?.[1] || []);
   const cards = visibleClothes.map((d) => `
-    <div class="card small"><img src="${esc(thumbUrl(d.url))}" alt="${esc(d.name)}" loading="lazy" /><div class="meta"><strong>${esc(d.name)}</strong><span class="generated-count">${esc(clothesGeneratedCountLabel(d))}</span></div></div>`).join('');
+    <div class="card small"><img data-src="${esc(thumbUrl(d.url))}" alt="${esc(d.name)}" /><div class="meta"><strong>${esc(d.name)}</strong><span class="generated-count">${esc(clothesGeneratedCountLabel(d))}</span></div></div>`).join('');
   const showList = state.catalogFolders.clothes !== null;
   app.innerHTML = `
     ${renderPageNav('clothes')}
@@ -1068,6 +1185,7 @@ function renderClothesPage() {
     button.addEventListener('click', selectCatalogFolder);
   });
   bindClothesSortControls();
+  observeQueuedCardImages([...app.querySelectorAll('.grid.small img[data-src]')]);
 }
 
 function renderCatalogEditorPage(type) {
@@ -1688,8 +1806,6 @@ function renderCharacterView() {
     if (pageScroll) window.scrollTo(pageScroll.x, pageScroll.y);
   }
 
-  updateStageOutfitNav(char, sel);
-
   const browseTransitionMs = state.stageTransitionMs;
   state.stageTransitionMs = null;
   const sameStageUrl = (a, b) => (window.ImageSwitch ? window.ImageSwitch.sameResourceUrl(a, b) : a === b);
@@ -1698,7 +1814,19 @@ function renderCharacterView() {
     transitionStageImage(displaySrc, `${char.name}${sel ? ` — ${selectedDressName}` : ''}`, options);
   } else if (state.stageTransitionSrc && !sameStageUrl(state.stageTransitionSrc, displaySrc)) {
     abortStageImageTransition();
+  } else if (imageQueue && displaySrc && sameStageUrl(state.stageDisplayedSrc, displaySrc)) {
+    // HTML に埋め込んだメイン画像: ブラウザーのダウンロードが終わるまで枠を使い中として押さえ、先読みを待たせる
+    const mounted = document.querySelector('#stage img:not(.stage-image-overlay)');
+    if (mounted) {
+      const handle = imageQueue.track(displaySrc, { tag: 'stage-mounted' });
+      mounted.addEventListener('load', () => handle.finish(), { once: true });
+      mounted.addEventListener('error', () => handle.fail(), { once: true });
+      if (mounted.complete && mounted.naturalWidth) handle.finish();
+      else if (mounted.complete) handle.fail();
+    }
   }
+
+  updateStageOutfitNav(char, sel);
 
   const advancedSettings = app.querySelector('.advanced-settings');
   advancedSettings.addEventListener('toggle', () => {
@@ -1875,6 +2003,10 @@ function abortStageImageTransition() {
     stageSwitchPlan = null;
   }
   state.stageImageRequest += 1;
+  if (imageQueue) {
+    imageQueue.cancelPending({ tag: 'stage' });
+    imageQueue.settleActive(state.stageTransitionSrc, false);
+  }
   state.stageTransitionSrc = null;
   document.querySelectorAll('#stage img.stage-image-overlay').forEach((image) => image.remove());
 }
@@ -1887,6 +2019,12 @@ function transitionStageImage(src, alt, options = {}) {
     stageSwitchPlan = null;
   }
   const request = ++state.stageImageRequest;
+  if (imageQueue) {
+    imageQueue.cancelPending({ tag: 'stage' });
+    // 途中だった前の遷移と、HTML埋め込みメイン画像の枠を離す（完了扱いにはしない）
+    imageQueue.settleActive(state.stageTransitionSrc, false);
+    imageQueue.settleActive(state.stageDisplayedSrc, false);
+  }
   state.stageTransitionSrc = src;
   document.querySelectorAll('#stage img.stage-image-overlay').forEach((image) => image.remove());
 
@@ -1897,7 +2035,7 @@ function transitionStageImage(src, alt, options = {}) {
   }
 
   const next = document.createElement('img');
-  next.alt = alt;
+  next.alt = ''; // キュー待ちの間 alt が見えないように、ダウンロード開始時に設定する
   next.draggable = false;
   next.className = 'stage-image-overlay';
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1947,43 +2085,47 @@ function transitionStageImage(src, alt, options = {}) {
     setStatus('画像を読み込めませんでした');
   };
 
-  const beginImageLoad = (onReady, onError) => {
-    next.src = src;
-    if (next.complete && next.naturalWidth) onReady();
-    else if (next.complete) onError();
+  // src を代入するのはキューがダウンロードを認めたとき。プログレッシブ判定もこの時点から始める
+  const armLoad = () => {
+    if (!isCurrent() || !next.isConnected) return;
+    next.alt = alt;
+    if (window.ImageSwitch && window.ImageSwitch.createStageSwitchPlan) {
+      stageSwitchPlan = window.ImageSwitch.createStageSwitchPlan({
+        alreadyReady: false,
+        onFade: startFade,
+        onProgressive: startProgressive,
+        onLoadedWhileProgressive: finishTransition,
+        onError: failOverlay,
+      });
+      const onReady = () => { if (stageSwitchPlan) stageSwitchPlan.notifyReady(); };
+      const onError = () => { if (stageSwitchPlan) stageSwitchPlan.notifyError(); };
+      window.ImageSwitch.whenImageReady(next, onReady, onError);
+      if (next.complete && next.naturalWidth) onReady();
+      else if (next.complete) onError();
+    } else {
+      const waitMs = (window.ImageSwitch && window.ImageSwitch.STAGE_PROGRESSIVE_WAIT_MS) || 1000;
+      const timer = window.setTimeout(() => {
+        if (isCurrent()) startProgressive();
+      }, waitMs);
+      const ready = () => {
+        window.clearTimeout(timer);
+        if (!isCurrent()) return;
+        if (next.classList.contains('stage-image-progressive')) finishTransition();
+        else startFade();
+      };
+      const fail = () => {
+        window.clearTimeout(timer);
+        failOverlay();
+      };
+      next.onload = ready;
+      next.onerror = fail;
+      if (next.complete && next.naturalWidth) ready();
+      else if (next.complete) fail();
+    }
   };
 
-  if (window.ImageSwitch && window.ImageSwitch.createStageSwitchPlan) {
-    stageSwitchPlan = window.ImageSwitch.createStageSwitchPlan({
-      alreadyReady: false,
-      onFade: startFade,
-      onProgressive: startProgressive,
-      onLoadedWhileProgressive: finishTransition,
-      onError: failOverlay,
-    });
-    const onReady = () => { if (stageSwitchPlan) stageSwitchPlan.notifyReady(); };
-    const onError = () => { if (stageSwitchPlan) stageSwitchPlan.notifyError(); };
-    window.ImageSwitch.whenImageReady(next, onReady, onError);
-    beginImageLoad(onReady, onError);
-  } else {
-    const waitMs = (window.ImageSwitch && window.ImageSwitch.STAGE_PROGRESSIVE_WAIT_MS) || 1000;
-    const timer = window.setTimeout(() => {
-      if (isCurrent()) startProgressive();
-    }, waitMs);
-    const ready = () => {
-      window.clearTimeout(timer);
-      if (!isCurrent()) return;
-      if (next.classList.contains('stage-image-progressive')) finishTransition();
-      else startFade();
-    };
-    const fail = () => {
-      window.clearTimeout(timer);
-      failOverlay();
-    };
-    next.onload = ready;
-    next.onerror = fail;
-    beginImageLoad(ready, fail);
-  }
+  // キャラ画面のメイン画像は最優先。待機中の先読みがあれば同じ要求が本線に繰り上がる
+  queueImage(src, { priority: 'now', tag: 'stage', img: next, onStart: armLoad });
 }
 
 
@@ -1992,6 +2134,8 @@ let stageOutfitSwipeBound = null;
 let stageOutfitTracker = null;
 
 function preloadGeneratedNeighbors(char, list, currentId) {
+  // 次の服の先読み。低速回線（枠1）ではキューが実行をスキップし、表示画像だけに回線を絞る
+  if (imageQueue) imageQueue.cancelPending({ tag: 'neighbor' });
   const index = list.findIndex((dress) => dress.id === currentId);
   const neighbors = index >= 0
     ? [list[index - 1], list[index + 1]]
@@ -2000,8 +2144,12 @@ function preloadGeneratedNeighbors(char, list, currentId) {
     if (!dress) continue;
     const version = selectedVersion(char, dress.id);
     if (!version?.url) continue;
-    const image = new Image();
-    image.src = version.url;
+    if (!imageQueue) {
+      const image = new Image();
+      image.src = version.url;
+      continue;
+    }
+    imageQueue.request(version.url, { priority: 'later', tag: 'neighbor' });
   }
 }
 
