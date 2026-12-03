@@ -120,12 +120,15 @@ test('If-None-Match と If-Modified-Since で 304 判定する', () => {
   }, { etag, mtime }), true);
 });
 
-test('キャッシュ方針: HTML は no-cache、バージョン一致の JS/CSS だけ長期キャッシュ', () => {
+test('キャッシュ方針: HTML は no-cache、バージョン一致の JS/CSS/画像だけ長期キャッシュ', () => {
   assert.equal(staticCacheControl({ kind: 'html' }), 'no-cache');
   assert.equal(staticCacheControl({ kind: 'js', versioned: true }), 'public, max-age=31536000, immutable');
   assert.equal(staticCacheControl({ kind: 'css', versioned: true }), 'public, max-age=31536000, immutable');
+  assert.equal(staticCacheControl({ kind: 'image', versioned: true }), 'private, max-age=31536000, immutable');
   assert.equal(staticCacheControl({ kind: 'js', versioned: false }), 'no-cache');
   assert.equal(staticCacheControl({ kind: 'css' }), 'no-cache');
+  assert.equal(staticCacheControl({ kind: 'image', versioned: false }), null);
+  assert.equal(staticCacheControl({ kind: 'image' }), null);
   assert.equal(assetKindFromMime('text/javascript; charset=utf-8'), 'js');
   assert.equal(assetKindFromMime('text/css; charset=utf-8'), 'css');
   assert.equal(assetKindFromMime('text/html; charset=utf-8'), 'html');
