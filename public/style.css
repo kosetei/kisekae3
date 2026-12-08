@@ -599,6 +599,25 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   object-fit: contain;
   border-radius: 3px;
 }
+.card.dress { position: relative; }
+/* 服カードの画像に重ねる「生成中／生成待ち」バッジ。position: absolute なのでカードの大きさは変わらない。
+   メイン画像側の表示も同じバッジを使い回せるよう、data-state で見た目だけ切り替える */
+.dress-state-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 1;
+  max-width: calc(100% - 12px);
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.7);
+  color: #fff;
+  font-size: 10px;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.dress-state-badge[data-state="running"] { background: var(--link); animation: pulse 1.2s ease-in-out infinite; }
 .card.dress .meta { margin-top: 3px; font-size: 11px; }
 .card.dress .meta strong { margin-bottom: 1px; overflow-wrap: anywhere; }
 .card.dress .dress-group-tag {
@@ -690,6 +709,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   padding-bottom: 12px;
 }
 .generation-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+/* 件数とボタンは常に同じ場所を取り、空のときは見えなくするだけにして、画面がずれないようにする */
+.queue-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.queue-controls[data-empty] { visibility: hidden; }
+.queue-info { min-width: 9em; font-size: 13px; color: var(--status); }
 .seed-settings, .prompt-settings { margin: 0; }
 .advanced-content > select { justify-self: start; max-width: 100%; }
 

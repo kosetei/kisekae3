@@ -56,6 +56,7 @@ const PUBLIC_ASSET_PATHS = [
   '/character-slideshow.js',
   '/clothes-sort.js',
   '/lazy-cards.js',
+  '/generation-queue.js',
   '/app.js',
 ];
 
