@@ -95,4 +95,28 @@ const mouse = OutfitSwipe.createSwipeTracker();
 mouse.pointerdown({ pointerId: 1, pointerType: 'mouse', button: 2, clientX: 200, clientY: 100 });
 assert.equal(mouse.pointerup({ pointerId: 1, clientX: 100, clientY: 100 }), 0);
 
+// 生成中でも、切り替え先の生成済みの服があれば左右移動できる（生成中かどうかは引数に取らない）
+assert.equal(OutfitSwipe.canBrowseGenerated(list, 'c'), true);
+assert.equal(OutfitSwipe.canBrowseGenerated(list, 'b'), true); // 未生成（生成中・生成待ち）を表示中でも、生成済みへ移れる
+assert.equal(OutfitSwipe.canBrowseGenerated(list, null), true);
+// 生成済みが 1 件だけのとき: それを表示中なら動かない。未生成を表示中ならその 1 件へ移れる
+assert.equal(OutfitSwipe.canBrowseGenerated(onlyC, 'c'), false);
+assert.equal(OutfitSwipe.canBrowseGenerated(onlyC, 'b'), true);
+// 生成済みがなければ移動しない
+assert.equal(OutfitSwipe.canBrowseGenerated([], 'a'), false);
+assert.equal(OutfitSwipe.canBrowseGenerated(undefined, 'a'), false);
+
+// 生成中・生成待ちの未生成の服は、候補（generatedList）に入らないので飛ばされる
+{
+  const scope = [{ id: 'g1' }, { id: 'running' }, { id: 'queued' }, { id: 'g2' }];
+  const done = new Set(['g1', 'g2']);
+  const candidates = OutfitSwipe.swipeableGeneratedDresses(scope, (dress) => done.has(dress.id));
+  assert.deepEqual(ids(candidates), ['g1', 'g2']);
+  assert.equal(candidates[OutfitSwipe.adjacentGeneratedIndex(candidates, scope, 'g1', 1)].id, 'g2');
+  assert.equal(candidates[OutfitSwipe.adjacentGeneratedIndex(candidates, scope, 'g2', 1)].id, 'g1');
+  // 生成中の服を表示中でも、次／前は生成済みの服
+  assert.equal(candidates[OutfitSwipe.adjacentGeneratedIndex(candidates, scope, 'running', 1)].id, 'g2');
+  assert.equal(candidates[OutfitSwipe.adjacentGeneratedIndex(candidates, scope, 'running', -1)].id, 'g1');
+}
+
 console.log('outfit-swipe tests passed');

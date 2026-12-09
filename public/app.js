@@ -2116,7 +2116,7 @@ function bindStageOutfitSwipe(stage) {
   });
   stage.addEventListener('pointerdown', (event) => {
     if (event.target.closest('button, a, input, select, textarea, .stage-outfit-nav')) return;
-    if (state.busy) return;
+    // 生成中でもフリックできる（切り替え先は生成済みの服だけ。showAdjacentGeneratedDress で判定）
     stageOutfitTracker.pointerdown(event);
     if (typeof stage.setPointerCapture === 'function' && event.pointerId != null) {
       try { stage.setPointerCapture(event.pointerId); } catch {
@@ -2163,7 +2163,8 @@ function updateStageOutfitNav(char, selectedDressId) {
     });
     stage.append(nav);
   }
-  const canBrowse = list.length > 1 && !state.busy;
+  // 生成中でも ‹ › は押せる。切り替え先がなければ（生成済みが 1 件でそれを表示中）無効
+  const canBrowse = OutfitSwipe.canBrowseGenerated(list, selectedDressId);
   nav.querySelector('.stage-outfit-prev').hidden = list.length <= 1;
   nav.querySelector('.stage-outfit-next').hidden = list.length <= 1;
   nav.querySelector('.stage-outfit-prev').disabled = !canBrowse;
@@ -2173,7 +2174,7 @@ function updateStageOutfitNav(char, selectedDressId) {
 }
 
 async function showAdjacentGeneratedDress(delta) {
-  if (state.busy || !state.currentCharacter) return;
+  if (!state.currentCharacter) return;
   const char = findCharacter(state.currentCharacter);
   if (!char) return;
   const { scopedDresses } = scopedDressesForCharacter();
@@ -2680,6 +2681,8 @@ async function runGenerationItem(item, { retry = false } = {}) {
         state.promptBaseline = state.prompt;
       }
     }
+    // 生成した服の表示バージョンを新しい画像にするだけで、選択中の服（state.selectedDress）は変えない。
+    // 生成中にフリックで別の生成済みの服を見ているときは、その表示のままにする
     if (onSameScreen) state.selectedGenerated[dressId] = res.url;
     setStatus(res.status === 'existing'
       ? `${dressNameById(dressId)}: 生成済みでした`
@@ -3410,7 +3413,7 @@ refreshServerStatus();
 window.addEventListener('keydown', (event) => {
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
   if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-  if (!state.currentCharacter || state.busy) return;
+  if (!state.currentCharacter) return;
   if (OutfitSwipe.isTypingTarget(event.target)) return;
   if (document.querySelector('dialog[open]')) return;
   event.preventDefault();
