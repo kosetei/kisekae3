@@ -43,6 +43,17 @@
     return generatedList.length - 1;
   }
 
+  // ステージの左右移動（フリック・‹ › ボタン・矢印キー）で切り替えられるか。
+  // 生成中（busy）かどうかは見ない。生成中でも、生成済みの服どうしは切り替えられる。
+  // 切り替え先の候補は generatedList（スコープ内の生成済みの服）だけなので、
+  // まだ画像がない服（生成中・生成待ちのものを含む）には止まらない。
+  // currentId が生成済みでなければ、そこから次／前の生成済みへ移れる。
+  function canBrowseGenerated(generatedList, currentId) {
+    if (!Array.isArray(generatedList) || !generatedList.length) return false;
+    if (generatedList.length > 1) return true;
+    return generatedList[0].id !== currentId;
+  }
+
   function positionLabel(generatedList, currentId) {
     if (!generatedList.length) return '';
     const index = generatedList.findIndex((dress) => dress.id === currentId);
@@ -133,6 +144,7 @@
     SWIPE_THRESHOLD_PX,
     swipeableGeneratedDresses,
     adjacentGeneratedIndex,
+    canBrowseGenerated,
     positionLabel,
     shouldAcceptSwipe,
     swipeDelta,
