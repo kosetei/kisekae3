@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import './lib/load-env.js'; // .env を読む (他の lib が env を読む前に実行する)
 import { estimateSleep, noteGenerationFinished } from './lib/sleep-estimate.js';
-import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, generateImage, isMockGenerator, sendWakeOnLan, getDefaultPrompt, getDefaultSeed } from './lib/generator.js';
+import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, collectImage, isMockGenerator, sendWakeOnLan, submitImage, getDefaultPrompt, getDefaultSeed } from './lib/generator.js';
+import { createGenerationJobQueue } from './lib/generation-job-queue.js';
 import { ensureAndWait, ensureStatus, isEnsureInProgress, launcherConfig, startEnsure } from './lib/comfyui-launcher.js';
 import { extendPcSleep, readPcSleep } from './lib/pc-power.js';
 import { createLeaseSession, GpuBusyError } from './lib/gpu-lease.js';
@@ -43,6 +44,9 @@ const PORT = Number(process.env.PORT || 3000);
 const gpuLease = createLeaseSession({
   freeGpuMemory: () => freeComfyMemoryIfIdle(),
 });
+const generationQueue = createGenerationJobQueue({
+  execute: (job, report) => executeGenerationJob(job, report),
+});
 const thumbnails = createThumbnailer({
   storeDir: STORE_DIR,
   ...thumbnailConfig(),
@@ -56,7 +60,6 @@ const PUBLIC_ASSET_PATHS = [
   '/character-slideshow.js',
   '/clothes-sort.js',
   '/lazy-cards.js',
-  '/generation-queue.js',
   '/app.js',
 ];
 
@@ -801,23 +804,9 @@ async function handleGenerate(res, body) {
     });
   }
 
-  if (!isMockGenerator()) {
-    const launcher = launcherConfig();
-    // AUTO_START=1 のときだけ、ComfyUI が止まっていれば起動してから生成する（既定は UI の確認ダイアログ経由）
-    if (launcher.enabled && (launcher.autoStart || isEnsureInProgress()) && !(await checkComfyuiHttp(comfyuiTarget().base))) {
-      if (!launcher.autoStart) {
-        return json(res, 503, { error: 'ComfyUI 起動中です。起動が終わってから生成してください', ensure: ensureStatus() });
-      }
-      const ensured = await ensureAndWait();
-      if (ensured.phase !== 'ready' && ensured.phase !== 'already_running') {
-        return json(res, 503, { error: `ComfyUI を起動できませんでした: ${ensured.message}`, ensure: ensured });
-      }
-    }
-  }
-
   const actualSeed = seed ?? getDefaultSeed();
   fs.mkdirSync(generatedDir, { recursive: true });
-  const job = {
+  const generatorJob = {
     characterFile: characterImage.filePath,
     dressFile: path.join(clothesDir, dressFile),
     outDir: generatedDir,
@@ -829,28 +818,65 @@ async function handleGenerate(res, body) {
     force,
     disableLora,
   };
-  // エンジン起動（start_comfy）では借りない。モデルの読み込みと生成の直前だけ借りる。
-  let result;
-  try {
-    result = isMockGenerator()
-      ? await generateImage(job)
-      : await gpuLease.withLease(() => generateImage(job));
-  } catch (error) {
-    if (error instanceof GpuBusyError) {
-      return json(res, 409, {
-        error: error.message,
-        code: 'gpu_busy',
-        holder: error.details?.holder ?? null,
-        kind: error.details?.kind ?? null,
-        expires_at: error.details?.expires_at ?? null,
-        queue: error.details?.queue ?? [],
-        blocked_by: error.details?.blocked_by ?? [],
-      });
-    }
-    throw error;
+  const { job: queuedJob, duplicate } = generationQueue.enqueue({
+    character,
+    dress,
+    variantId: selectedVariant,
+    selectedVariant,
+    force: Boolean(force),
+    seed: actualSeed,
+    disableLora: Boolean(disableLora),
+    actualPrompt,
+    actualCharacterPrompt,
+    actualDressPrompt,
+    generatedDir,
+    generatorJob,
+  });
+  if (duplicate) {
+    return json(res, 200, { status: 'duplicate', job: queuedJob });
   }
-  noteGenerationFinished();
+  return json(res, 202, { status: 'queued', job: queuedJob });
+}
 
+function unavailableError(message) {
+  const error = new Error(message);
+  error.code = 'comfy_unavailable';
+  return error;
+}
+
+async function executeGenerationJob(job, report) {
+  if (!isMockGenerator()) {
+    const launcher = launcherConfig();
+    const ready = await checkComfyuiHttp(comfyuiTarget().base);
+    if (!ready) {
+      // AUTO_START=1 のときだけ、ComfyUI が止まっていれば起動してから生成する。
+      // それ以外は消さずにキューを止める（画面から起動して再開する）。
+      if (launcher.enabled && (launcher.autoStart || isEnsureInProgress())) {
+        const ensured = await ensureAndWait();
+        if (ensured.phase !== 'ready' && ensured.phase !== 'already_running') {
+          throw unavailableError(`ComfyUI を起動できませんでした: ${ensured.message}`);
+        }
+      } else if (isEnsureInProgress()) {
+        throw unavailableError('ComfyUI 起動中です。起動が終わってから再開してください');
+      } else {
+        throw unavailableError('ComfyUI が応答していません');
+      }
+    }
+  }
+
+  const run = async () => {
+    const submitted = await submitImage(job.generatorJob);
+    report({ promptId: submitted.promptId });
+    return collectImage(job.generatorJob, submitted);
+  };
+  // エンジン起動（start_comfy）では借りない。モデルの読み込みと生成の直前だけ借りる。
+  const result = isMockGenerator() ? await run() : await gpuLease.withLease(run);
+  noteGenerationFinished();
+  return finalizeGeneratedJob(job, result);
+}
+
+function finalizeGeneratedJob(job, result) {
+  const { character, dress, selectedVariant, actualPrompt, actualCharacterPrompt, actualDressPrompt } = job;
   const generatedMetadata = readGeneratedMetadata();
   generatedMetadata[character] ??= {};
   generatedMetadata[character][selectedVariant] ??= {};
@@ -858,8 +884,8 @@ async function handleGenerate(res, body) {
     prompt: actualPrompt,
     characterPrompt: actualCharacterPrompt,
     dressPrompt: actualDressPrompt,
-    seed: actualSeed,
-    disableLora: disableLora ?? false,
+    seed: job.seed,
+    disableLora: job.disableLora ?? false,
   };
   writeGeneratedMetadata(generatedMetadata);
 
@@ -870,15 +896,17 @@ async function handleGenerate(res, body) {
   promptSettings.characters[character].lastPrompt = actualCharacterPrompt;
   writePromptSettings(promptSettings);
 
-  const createdAt = fs.statSync(path.join(generatedDir, result.file)).mtime.toISOString();
-  thumbnails.prefetch(path.join(generatedDir, result.file));
-  return json(res, 200, {
+  const filePath = path.join(job.generatedDir, result.file);
+  const createdAt = fs.statSync(filePath).mtime.toISOString();
+  thumbnails.prefetch(filePath);
+  return {
     status: 'generated',
     mock: Boolean(result.mock),
+    promptId: result.promptId || job.promptId || null,
     file: result.file,
-    url: storeUrl(['generated', character, result.file], path.join(generatedDir, result.file)),
+    url: storeUrl(['generated', character, result.file], filePath),
     createdAt,
-  });
+  };
 }
 
 // One read per folder. Callers that test many ids share the list instead of
@@ -1490,6 +1518,7 @@ const server = http.createServer(async (req, res) => {
       ]);
       return json(res, 200, {
         ...serverStatus,
+        generationJobs: generationQueue.snapshot(),
         sleepEstimate,
         pcSleep,
         // ComfyUI のオンデマンド起動（COMFYUI_START_TASK）が使えるか、起動処理中か
@@ -1498,6 +1527,19 @@ const server = http.createServer(async (req, res) => {
         starting: ensure.inProgress,
         ensure,
       });
+    }
+    if (pathname === '/api/generation-jobs' && req.method === 'GET') {
+      return json(res, 200, generationQueue.snapshot());
+    }
+    if (pathname === '/api/generation-queue/clear' && req.method === 'POST') {
+      await readBody(req).catch(() => ({}));
+      const removed = generationQueue.clearPending();
+      return json(res, 200, { removed, ...generationQueue.snapshot() });
+    }
+    if (pathname === '/api/generation-queue/resume' && req.method === 'POST') {
+      await readBody(req).catch(() => ({}));
+      const resumed = generationQueue.resume();
+      return json(res, 200, { resumed, ...generationQueue.snapshot() });
     }
     if (pathname === '/api/comfyui/ensure' && req.method === 'GET') {
       return json(res, 200, ensureStatus());

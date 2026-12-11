@@ -273,7 +273,7 @@ function setComfyuiStatus(nextState, { mock = false, startAvailable = state.comf
     }
   }
   // 判定が終わったら着せ替え画面だけ描き直す（表示が変わらないときと、生成中は描き直さない。
-  // 生成中は理由の表示が一瞬古いままになるが、runGenerationItem() 側でも状態を確かめる）
+  // 生成中は理由の表示が一瞬古いままになるが、生成開始時にも状態を確かめる）
   const changed = previous.state !== nextState || previous.mock !== mock || !previous.checked
     || previous.startAvailable !== startAvailable || previous.autoStart !== autoStart;
   if (changed && state.catalog && state.currentCharacter && !state.busy) renderCharacterView();
@@ -1896,11 +1896,8 @@ function renderCharacterView() {
     generateSelectedBtn.disabled = !generation.canPress;
     generateSelectedBtn.addEventListener('click', () => requestGeneration(char, sel, { variantId: selectedVariantId }));
   }
-  document.getElementById('queue-resume')?.addEventListener('click', () => generationQueue?.resume());
-  document.getElementById('queue-clear')?.addEventListener('click', () => {
-    const removed = generationQueue?.clear() || 0;
-    setStatus(removed ? `生成待ち ${removed}件を取り消しました（生成中の1件は続きます）` : '取り消す生成待ちはありません');
-  });
+  document.getElementById('queue-resume')?.addEventListener('click', () => resumeGenerationQueue());
+  document.getElementById('queue-clear')?.addEventListener('click', () => clearGenerationQueue());
 }
 
 async function deleteCatalogGroup(event) {
@@ -2519,30 +2516,38 @@ async function deletePromptPreset(scope) {
 }
 
 // ---------------------------------------------------------------------------
-// 生成キュー（画面内だけ。再読み込みで消える。順番・重複排除は public/generation-queue.js）
+// 生成キュー（サーバーが正本。ここは投影だけ）
 // ---------------------------------------------------------------------------
 
-function dressNameById(dressId) {
-  return state.catalog?.clothes.find((d) => d.id === dressId)?.name || dressId;
-}
+let serverGenerationJobs = [];
+let serverGenerationCounts = { queued: 0, running: 0, pending: 0, totalActive: 0, recent: 0 };
+let serverGenerationPaused = false;
+let serverGenerationPauseReason = null;
+let generationPollTimer = 0;
+let generationPollInFlight = false;
+let creatingGenerationJob = false;
+const seenGenerationResults = new Set();
 
-const generationQueue = window.GenerationQueue
-  ? window.GenerationQueue.createGenerationQueue({
-    run: runGenerationItem,
-    onChange: syncQueueUi,
-    onPause: (item, reason) => {
-      setStatus(reason === 'gpu_busy'
-        ? 'GPU が使用中のため、生成待ちを一時停止しました。「キューを再開」で続けます'
-        : '今は生成できないため、生成待ちを一時停止しました。準備ができたら「キューを再開」を押してください');
-    },
-  })
-  : null;
+function generationSnapshot() {
+  return {
+    pending: serverGenerationCounts.queued,
+    running: serverGenerationCounts.running,
+    paused: serverGenerationPaused,
+    pauseReason: serverGenerationPauseReason,
+    total: serverGenerationCounts.totalActive,
+  };
+}
 
 function queueStatusOf(characterId, dressId) {
-  return generationQueue ? generationQueue.statusOf(characterId, dressId) : (state.busy && characterId === state.currentCharacter && dressId === state.selectedDress ? 'running' : null);
+  const job = serverGenerationJobs.find((item) => (
+    (item.status === 'running' || item.status === 'queued')
+    && item.character === characterId
+    && item.dress === dressId
+  ));
+  if (!job) return null;
+  return job.status === 'running' ? 'running' : 'queued';
 }
 
-// 服カードの画像に重ねるバッジ（position: absolute。カードの大きさは変えない）
 function queueBadgeHtml(status) {
   if (!status) return '';
   return `<span class="dress-state-badge" data-state="${status}">${status === 'running' ? '生成中' : '生成待ち'}</span>`;
@@ -2550,11 +2555,16 @@ function queueBadgeHtml(status) {
 
 function queueInfoText(snapshot) {
   if (!snapshot.total) return '生成待ち 0件';
-  return `生成待ち ${snapshot.pending}件${snapshot.paused ? '（一時停止中）' : ''}`;
+  if (snapshot.paused) {
+    return snapshot.pauseReason === 'gpu_busy'
+      ? `生成待ち ${snapshot.pending}件（GPU使用中により一時停止）`
+      : `生成待ち ${snapshot.pending}件（一時停止中）`;
+  }
+  return `生成待ち ${snapshot.pending}件`;
 }
 
 function queueControlsHtml() {
-  const snapshot = generationQueue?.snapshot() || { total: 0, pending: 0, paused: false };
+  const snapshot = generationSnapshot();
   return `<span id="queue-controls" class="queue-controls" ${snapshot.total ? '' : 'data-empty'}>
             <span id="queue-info" class="queue-info" role="status">${esc(queueInfoText(snapshot))}</span>
             <button id="queue-resume" type="button" ${snapshot.paused ? '' : 'disabled'}>キューを再開</button>
@@ -2562,9 +2572,7 @@ function queueControlsHtml() {
           </span>`;
 }
 
-// 描き直さずに、バッジと件数だけを更新する
-function syncQueueUi(snapshot = generationQueue?.snapshot()) {
-  if (!snapshot) return;
+function syncQueueUi(snapshot = generationSnapshot()) {
   const characterId = state.currentCharacter;
   if (characterId) {
     document.querySelectorAll('button.dress').forEach((button) => {
@@ -2591,12 +2599,116 @@ function syncQueueUi(snapshot = generationQueue?.snapshot()) {
     const clear = document.getElementById('queue-clear');
     if (clear) clear.disabled = !snapshot.pending;
   }
+  const stage = document.getElementById('stage');
+  if (stage) {
+    const runningHere = serverGenerationJobs.some((item) => (
+      item.status === 'running'
+      && item.character === state.currentCharacter
+      && item.dress === state.selectedDress
+    ));
+    state.busy = runningHere;
+    stage.classList.toggle('busy', runningHere);
+    const spinner = stage.querySelector('.spinner');
+    if (runningHere && !spinner) {
+      const spinnerEl = document.createElement('div');
+      spinnerEl.className = 'spinner';
+      spinnerEl.textContent = '生成中…';
+      stage.append(spinnerEl);
+    } else if (!runningHere) {
+      spinner?.remove();
+    }
+  }
 }
 
-// 利用者の操作から呼ぶ。止まっていなければすぐ生成し、生成中なら末尾に並べる。
-// 生成に使う値（シード・プロンプト・LoRA）は、押した時点のものをキューに持たせる。
+function applyGenerationSnapshot(snapshot) {
+  if (!snapshot || !Array.isArray(snapshot.jobs)) return;
+  serverGenerationJobs = snapshot.jobs;
+  serverGenerationCounts = snapshot.counts || serverGenerationCounts;
+  serverGenerationPaused = Boolean(snapshot.paused);
+  serverGenerationPauseReason = snapshot.pauseReason || null;
+  let catalogChanged = false;
+  for (const job of snapshot.jobs) {
+    if ((job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled') || seenGenerationResults.has(job.id)) continue;
+    seenGenerationResults.add(job.id);
+    if (job.status !== 'completed' || !job.result?.file) {
+      if (job.status === 'failed' && state.currentCharacter === job.character) {
+        setStatus(`生成失敗（${dressNameById(job.dress)}）: ${job.error?.message || '不明なエラー'}`);
+      }
+      continue;
+    }
+    const char = findCharacter(job.character);
+    if (!char) continue;
+    const dressId = job.dress;
+    if (!generatedVersions(char, dressId).some((version) => version.url === job.result.url)) {
+      char.generated[dressId] = [
+        { file: job.result.file, url: job.result.url, createdAt: job.result.createdAt },
+        ...generatedVersions(char, dressId),
+      ];
+      catalogChanged = true;
+    }
+    if (state.currentCharacter === char.id) {
+      state.selectedGenerated[dressId] = job.result.url;
+      if (job.fromEditor && state.selectedDress === dressId) {
+        state.dressPromptBaseline = state.dressPrompt;
+        state.characterPromptBaseline = state.characterPrompt;
+        state.promptBaseline = state.prompt;
+      }
+    }
+    setStatus(`${dressNameById(dressId)}: 生成しました${job.result.mock ? '（mock）' : '（ComfyUI）'}`);
+  }
+  syncQueueUi();
+  if (catalogChanged && state.currentCharacter) renderCharacterView();
+}
+
+async function refreshGenerationJobs() {
+  if (generationPollInFlight) return;
+  generationPollInFlight = true;
+  try {
+    const snapshot = await api('/api/generation-jobs');
+    applyGenerationSnapshot(snapshot);
+  } catch {
+    // サーバー側キューが取れないときは直前の投影を残す
+  } finally {
+    generationPollInFlight = false;
+    clearTimeout(generationPollTimer);
+    generationPollTimer = setTimeout(refreshGenerationJobs, serverGenerationCounts.totalActive ? 2000 : 10000);
+  }
+}
+
+async function createGenerationJob(payload) {
+  return api('/api/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+async function resumeGenerationQueue() {
+  try {
+    const snapshot = await api('/api/generation-queue/resume', { method: 'POST' });
+    applyGenerationSnapshot(snapshot);
+    setStatus('生成キューを再開しました');
+  } catch (error) {
+    setStatus(`キューを再開できませんでした: ${error.message}`);
+  }
+}
+
+async function clearGenerationQueue() {
+  try {
+    const snapshot = await api('/api/generation-queue/clear', { method: 'POST' });
+    const removed = snapshot.removed || 0;
+    applyGenerationSnapshot(snapshot);
+    setStatus(removed ? `生成待ち ${removed}件を取り消しました（生成中の1件は続きます）` : '取り消す生成待ちはありません');
+  } catch (error) {
+    setStatus(`キューを空にできませんでした: ${error.message}`);
+  }
+}
+
+// 利用者の操作から呼ぶ。リクエストはサーバーのキューへ入れるだけで、完了は
+// refreshGenerationJobs の投影で知る。生成に使う値（シード・プロンプト・LoRA）は、
+// 押した時点のものをジョブに持たせる。
 async function requestGeneration(char, dressId, { force = false, variantId = null, promptParts = null } = {}) {
-  if (!generationQueue) return;
+  if (creatingGenerationJob) return;
   const generation = generationAvailability();
   if (generation.startable) {
     confirmStartComfyui();
@@ -2611,100 +2723,49 @@ async function requestGeneration(char, dressId, { force = false, variantId = nul
     setStatus('シードは0以上の整数を入力してください');
     return;
   }
-  const result = generationQueue.enqueue({
-    character: char.id,
-    dress: dressId,
-    variantId: variantId || selectedDressVariant(dressId),
-    force,
-    seed,
-    characterPrompt: promptParts?.characterPrompt ?? state.characterPrompt,
-    dressPrompt: promptParts?.dressPrompt ?? state.dressPrompt,
-    // 画面の入力欄そのままで生成するときだけ、生成後に「保存済み」の基準を更新する
-    fromEditor: !promptParts,
-    disableLora: state.disableLora,
-  });
-  if (result === 'duplicate') {
-    setStatus(`${dressNameById(dressId)} はすでに生成待ち（または生成中）です`);
-  } else if (result === 'queued') {
-    setStatus(`${dressNameById(dressId)} を生成待ちに追加しました（待ち ${generationQueue.snapshot().pending}件）`);
-  }
-}
-
-// キューから 1 件ずつ呼ばれる。成功・失敗にかかわらず戻れば、キューが次へ進む
-async function runGenerationItem(item, { retry = false } = {}) {
-  const char = findCharacter(item.character);
-  if (!char) return { ok: false }; // キャラが消えていたら飛ばす
-  const generation = generationAvailability();
-  if (generation.startable) {
-    confirmStartComfyui();
-    return { ok: false, pause: true };
-  }
-  if (!generation.available) {
-    setStatus(generation.reason);
-    return { ok: false, pause: true };
-  }
-  const dressId = item.dress;
-  const prompt = combinePrompts(item.characterPrompt, item.dressPrompt);
-  state.busy = true;
-  if (state.currentCharacter) renderCharacterView();
+  creatingGenerationJob = true;
   try {
-    const res = await api('/api/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        character: char.id,
-        dress: dressId,
-        dressVariant: item.variantId,
-        prompt,
-        characterPrompt: item.characterPrompt,
-        dressPrompt: item.dressPrompt,
-        seed: item.seed,
-        force: item.force,
-        disableLora: item.disableLora,
-      }),
+    const res = await createGenerationJob({
+      character: char.id,
+      dress: dressId,
+      dressVariant: variantId || selectedDressVariant(dressId),
+      prompt: combinePrompts(promptParts?.characterPrompt ?? state.characterPrompt, promptParts?.dressPrompt ?? state.dressPrompt),
+      characterPrompt: promptParts?.characterPrompt ?? state.characterPrompt,
+      dressPrompt: promptParts?.dressPrompt ?? state.dressPrompt,
+      seed,
+      force,
+      disableLora: state.disableLora,
+      fromEditor: !promptParts,
     });
-    if (!generatedVersions(char, dressId).some((version) => version.url === res.url)) {
-      char.generated[dressId] = [
-        { file: res.file, url: res.url, createdAt: res.createdAt },
-        ...generatedVersions(char, dressId),
-      ];
-    }
-    const onSameScreen = state.currentCharacter === char.id;
-    if (res.status === 'generated') {
-      const dressSettings = promptSettingsForDress(dressId);
-      state.promptSettings.clothes[dressId] = { ...dressSettings, lastPrompt: item.dressPrompt };
-      const characterSettings = promptSettingsForCharacter(char.id);
-      state.promptSettings.characters[char.id] = { ...characterSettings, lastPrompt: item.characterPrompt };
-      if (item.fromEditor && onSameScreen && state.selectedDress === dressId) {
-        state.dressPromptBaseline = state.dressPrompt;
-        state.characterPromptBaseline = state.characterPrompt;
-        state.promptBaseline = state.prompt;
+    if (res.status === 'existing') {
+      await refreshCatalog();
+      if (state.currentCharacter === char.id) {
+        state.selectedGenerated[dressId] = res.url;
+        if (!promptParts && state.selectedDress === dressId) {
+          state.dressPromptBaseline = state.dressPrompt;
+          state.characterPromptBaseline = state.characterPrompt;
+          state.promptBaseline = state.prompt;
+        }
       }
+      setStatus(`${dressNameById(dressId)}: 生成済みでした`);
+      renderCurrentView();
+    } else if (res.status === 'duplicate') {
+      setStatus(`${dressNameById(dressId)} はすでに生成待ち（または生成中）です`);
+    } else {
+      setStatus(`${dressNameById(dressId)} を生成待ちに追加しました`);
     }
-    // 生成した服の表示バージョンを新しい画像にするだけで、選択中の服（state.selectedDress）は変えない。
-    // 生成中にフリックで別の生成済みの服を見ているときは、その表示のままにする
-    if (onSameScreen) state.selectedGenerated[dressId] = res.url;
-    setStatus(res.status === 'existing'
-      ? `${dressNameById(dressId)}: 生成済みでした`
-      : `${dressNameById(dressId)}: 生成しました${res.mock ? '（mock）' : '（ComfyUI）'}`);
-    return { ok: true };
-  } catch (e) {
-    if (e.status === 409 && e.data?.code === 'gpu_busy') {
-      setStatus(retry ? e.message : `${e.message}（少し待って 1 回だけやり直します）`);
-      return { ok: false, gpuBusy: true };
-    }
-    setStatus(`生成失敗（${dressNameById(dressId)}）: ${e.message}`);
-    return { ok: false };
+    await refreshGenerationJobs();
+  } catch (error) {
+    setStatus(`生成待ちに追加できませんでした: ${error.message}`);
   } finally {
-    state.busy = false;
-    if (state.currentCharacter) renderCharacterView();
+    creatingGenerationJob = false;
   }
 }
 
-// 未生成の服を、画面の順にキューへ入れる（すでに待ち・生成中のものは入れない）
-function generateAll() {
+// 未生成の服を、画面の順にサーバーのキューへ入れる（すでに待ち・生成中のものは入れない）
+async function generateAll() {
   const char = findCharacter(state.currentCharacter);
-  if (!char || !generationQueue) return;
+  if (!char || creatingGenerationJob) return;
   const missing = state.catalog.clothes.filter((d) => !generatedVersions(char, d.id).length);
   if (generationAvailability().startable) {
     confirmStartComfyui();
@@ -2715,18 +2776,43 @@ function generateAll() {
     setStatus('シードは0以上の整数を入力してください');
     return;
   }
-  const { added, duplicates } = generationQueue.enqueueMany(missing.map((d) => ({
-    character: char.id,
-    dress: d.id,
-    variantId: d.variants?.[0]?.id || d.id,
-    force: false,
-    seed,
-    characterPrompt: state.characterPrompt,
-    dressPrompt: promptForSettings(promptSettingsForDress(d.id), state.dressPrompt),
-    fromEditor: false,
-    disableLora: state.disableLora,
-  })));
-  setStatus(`${added}件を生成待ちに追加しました${duplicates ? `（${duplicates}件はすでに待ち・生成中）` : ''}`);
+  creatingGenerationJob = true;
+  let added = 0;
+  let duplicates = 0;
+  let existing = 0;
+  let failed = 0;
+  try {
+    for (const dress of missing) {
+      try {
+        const res = await createGenerationJob({
+          character: char.id,
+          dress: dress.id,
+          dressVariant: dress.variants?.[0]?.id || dress.id,
+          prompt: combinePrompts(state.characterPrompt, promptForSettings(promptSettingsForDress(dress.id), state.dressPrompt)),
+          characterPrompt: state.characterPrompt,
+          dressPrompt: promptForSettings(promptSettingsForDress(dress.id), state.dressPrompt),
+          seed,
+          force: false,
+          disableLora: state.disableLora,
+          fromEditor: false,
+        });
+        if (res.status === 'duplicate') duplicates += 1;
+        else if (res.status === 'existing') existing += 1;
+        else added += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+  } finally {
+    creatingGenerationJob = false;
+  }
+  await refreshGenerationJobs();
+  const bits = [];
+  if (added) bits.push(`${added}件を生成待ちに追加`);
+  if (duplicates) bits.push(`${duplicates}件はすでに待ち・生成中`);
+  if (existing) bits.push(`${existing}件は生成済みでした`);
+  if (failed) bits.push(`${failed}件は追加できませんでした`);
+  setStatus(bits.join('、') || '追加する未生成の服はありません');
 }
 
 function setStatus(msg) {
@@ -3039,15 +3125,17 @@ function renderCurrentView() {
 let serverStatusRequestId = 0;
 let wakeInFlight = false;
 
-async function refreshServerStatus() {
+async function refreshServerStatus({ silent = false } = {}) {
   const el = document.getElementById('server-status');
   if (!el) return;
   if (wakeInFlight) return;
   const wakeButton = document.getElementById('wake-button');
   const requestId = ++serverStatusRequestId;
   if (wakeButton) wakeButton.hidden = true;
-  el.dataset.state = 'checking';
-  el.textContent = '確認中…';
+  if (!silent) {
+    el.dataset.state = 'checking';
+    el.textContent = '確認中…';
+  }
   hideStartEta();
   let status;
   try {
@@ -3058,6 +3146,7 @@ async function refreshServerStatus() {
   }
   if (requestId !== serverStatusRequestId) return;
   lastServerStatus = status;
+  if (status?.generationJobs) applyGenerationSnapshot(status.generationJobs);
   updateSleepEstimate(status);
   // 同じ確認結果を服フィルタと生成ボタンにも使う（画面遷移ごとの追加リクエストはしない）
   if (status) {
@@ -3306,8 +3395,8 @@ document.getElementById('wake-button')?.addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------------------
-// スリープまでの推定（ヘッダー）。サーバーが状態確認のときに返した推定時刻まで、表示だけをこのタブで数える。
-// 表示の更新はタイマーで文字を書き換えるだけで、サーバーには問い合わせない
+// スリープまでの目安（ヘッダー）。サーバーの統合スナップショットを正本にし、
+// 30 秒ごとに取り直す。時刻は絶対時刻で持ち、表示だけをこのタブで数える。
 // ---------------------------------------------------------------------------
 
 const SLEEP_ESTIMATE_BASIS_LABELS = {
@@ -3357,45 +3446,54 @@ function updateSleepEstimate(status) {
   const el = sleepEstimateElement();
   const estimate = status?.sleepEstimate;
   const pc = status?.pcSleep;
-  // 生成中は、実測値より「スリープしない」を優先する
-  if (estimate?.busy) {
-    el.hidden = false;
-    el.innerHTML = '<span aria-hidden="true">💤</span>生成中はスリープしません';
-    el.title = 'ComfyUI が生成中なので、スリープ防止タスクが動いていればスリープしません（推定）';
-    return;
-  }
+  const generationActive = Boolean(
+    estimate?.busy
+    || (status?.generationJobs?.counts?.totalActive || 0) > 0
+    || serverGenerationCounts.totalActive > 0
+  );
+
   if (pc?.available && pc.sleepDisabled) {
     el.hidden = false;
     el.innerHTML = '<span aria-hidden="true">💤</span>スリープは無効';
     el.title = 'Windows のスリープ タイムアウトが 0（無効）です';
     return;
   }
-  // PC から実際のアイドル時間と keep_awake の保持期限が取れたときは、それを表示する
-  if (pc?.available && pc.loggedOn !== false && Number.isFinite(pc.remainingSec)) {
+
+  // サーバーが返す統合スナップショット（OS アイドル + 全保持の最も遅い方）を正本にする。
+  // 旧 comfy-sleep の残り時間だけを使うと、GPU 使用権の保持と食い違う。
+  const effectiveAt = pc?.available ? Date.parse(pc.sleepAt || '') : NaN;
+  if (pc?.available && Number.isFinite(effectiveAt)) {
     el.hidden = false;
     sleepEstimateIsMax = false;
-    sleepEstimateAt = Date.now() + pc.remainingSec * 1000;
+    sleepEstimateAt = effectiveAt;
     const bits = [];
     if (pc.idleStartBasis === 'resume' && pc.idleStartMinutes != null) bits.push(`復帰から約${pc.idleStartMinutes}分`);
     else if (pc.idleStartBasis === 'boot' && pc.idleStartMinutes != null) bits.push(`起動から約${pc.idleStartMinutes}分`);
     else if (pc.idleMinutes !== null && pc.idleMinutes !== undefined) bits.push(`最終入力から約${pc.idleMinutes}分`);
     if (pc.timeoutMinutes !== null && pc.timeoutMinutes !== undefined) bits.push(`設定${pc.timeoutMinutes}分`);
-    if (pc.holdActive && pc.holdUntil) {
-      bits.push(`スリープ防止は${new Date(pc.holdUntil).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}まで`);
-    }
-    el.title = `スリープまでの目安（実測）: ${bits.join(' / ')}。PC を直接操作すると延びます。他のアプリがスリープを止めているともっと遅くなります`;
+    const preventionLabels = (pc.preventions || []).map((item) => item.label || item.labelShort).filter(Boolean);
+    if (preventionLabels.length) bits.push(`防止: ${preventionLabels.join(' / ')}`);
+    else if (pc.remainingIdleSec === 0) bits.push('OS のアイドル時間はすでに経過');
+    if (generationActive) bits.push('生成キューが動いています');
+    el.title = `スリープまでの目安（統合）: ${bits.join(' / ')}。PC を直接操作すると延びます。他のアプリがスリープを止めているともっと遅くなります`;
     renderSleepEstimate();
     if (sleepEstimateAt > Date.now()) sleepEstimateTimer = setInterval(renderSleepEstimate, 30000);
     return;
   }
-  // 取れないときは、これまでの ComfyUI 履歴からの推定にフォールバックする
+
+  // 統合スナップショットが取れないときだけ、生成中／履歴からの推定に落とす。
+  if (generationActive) {
+    el.hidden = false;
+    el.innerHTML = '<span aria-hidden="true">💤</span>生成中はスリープしません';
+    el.title = 'ComfyUI が生成中なので、スリープ防止タスクが動いていればスリープしません（推定）';
+    return;
+  }
   sleepEstimateIsMax = true;
-  if (!estimate || (!estimate.busy && !estimate.sleepAt)) {
+  if (!estimate || !estimate.sleepAt) {
     el.hidden = true;
     return;
   }
   el.hidden = false;
-  // サーバーとの時計のずれを避けるため、残り秒数から自分の時計の時刻に直す
   sleepEstimateAt = Date.now() + estimate.remainingSec * 1000;
   const basis = SLEEP_ESTIMATE_BASIS_LABELS[estimate.basis] || '最後の活動';
   const lastActivity = new Date(estimate.lastActivityAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
@@ -3409,6 +3507,10 @@ function updateSleepEstimate(status) {
 }
 
 refreshServerStatus();
+refreshGenerationJobs();
+setInterval(() => {
+  if (!document.hidden) refreshServerStatus({ silent: true });
+}, 30000);
 
 window.addEventListener('keydown', (event) => {
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;

@@ -26,7 +26,7 @@ function copyTree(src, dest) {
   }
 }
 
-function request(port, urlPath, { method = 'GET', headers = {} } = {}) {
+function request(port, urlPath, { method = 'GET', headers = {}, body = null } = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request({
       hostname: '127.0.0.1',
@@ -46,6 +46,7 @@ function request(port, urlPath, { method = 'GET', headers = {} } = {}) {
       });
     });
     req.on('error', reject);
+    if (body !== null) req.write(body);
     req.end();
   });
 }
@@ -62,6 +63,10 @@ async function startServer() {
   copyTree(path.join(ROOT, 'public'), path.join(root, 'public'));
   fs.copyFileSync(path.join(ROOT, 'server.js'), path.join(root, 'server.js'));
   fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(root, 'package.json'));
+  fs.copyFileSync(
+    path.join(ROOT, 'image_flux2_klein_image_edit_9b_distilled.json'),
+    path.join(root, 'image_flux2_klein_image_edit_9b_distilled.json'),
+  );
 
   const store = path.join(root, 'store');
   fs.mkdirSync(path.join(store, 'characters'), { recursive: true });
@@ -475,6 +480,43 @@ test('カタログの画像 URL には mtime 由来の ?v= が付き、差し替
   assert.notEqual(next.characters[0].iconUrl, iconUrl);
   assert.equal(next.characters[0].iconUrl.split('?')[0], iconPath);
   assert.notEqual(updated.headers.etag, first.headers.etag);
+});
+
+test('生成はサーバー側キューに入り、完了をポーリングで取得できる', async () => {
+  const payload = JSON.stringify({ character: 'chara1', dress: 'd1', force: true });
+  const created = await request(ctx.port, '/api/generate', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: payload,
+  });
+  assert.equal(created.status, 202);
+  const createdBody = JSON.parse(created.body.toString('utf8'));
+  assert.equal(createdBody.status, 'queued');
+  assert.ok(createdBody.job?.id);
+
+  const duplicate = await request(ctx.port, '/api/generate', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: payload,
+  });
+  assert.equal(JSON.parse(duplicate.body.toString('utf8')).status, 'duplicate');
+
+  let completed = null;
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    const res = await request(ctx.port, '/api/generation-jobs');
+    assert.equal(res.status, 200);
+    const snapshot = JSON.parse(res.body.toString('utf8'));
+    completed = snapshot.jobs.find((job) => job.id === createdBody.job.id && job.status === 'completed');
+    if (completed) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.ok(completed, '生成ジョブが完了しませんでした');
+  assert.equal(completed.result.mock, true);
+  assert.match(completed.result.file, /^d1__.*\.svg$/);
+
+  const catalog = JSON.parse((await request(ctx.port, '/api/catalog')).body.toString('utf8'));
+  assert.equal(catalog.characters[0].generated.d1.length, 2);
 });
 
 test('after: stop server', async () => {
