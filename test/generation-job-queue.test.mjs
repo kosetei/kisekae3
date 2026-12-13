@@ -70,6 +70,60 @@ test('gpu_busy は1回だけ待って再試行し、失敗したら一時停止�
   assert.equal(attempts, 2);
 });
 
+test('一時停止のあいだも再試行し、GPU が空いたら自动生成を始める', async () => {
+  let busy = true;
+  const calls = [];
+  const q = createGenerationJobQueue({
+    retryDelayMs: 1,
+    delay: async () => {},
+    resumeRetryMs: 10,
+    execute: async (job) => {
+      calls.push(job.dress);
+      if (busy) {
+        const error = new Error('gpu busy');
+        error.code = 'gpu_busy';
+        throw error;
+      }
+      return { status: 'generated', file: `${job.dress}.png` };
+    },
+  });
+  q.enqueue(payload('c', 'a'));
+  q.enqueue(payload('c', 'b'));
+  await tick();
+  assert.equal(q.snapshot().paused, true);
+  assert.deepEqual(calls, ['a', 'a']);
+  busy = false;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  await tick();
+  const snap = q.snapshot();
+  assert.equal(snap.paused, false);
+  assert.equal(snap.counts.totalActive, 0);
+  assert.deepEqual(calls, ['a', 'a', 'a', 'b']);
+});
+
+test('忙しいあいだは一時停止を続け、再試行の間隔が空くだけ試す', async () => {
+  const calls = [];
+  const q = createGenerationJobQueue({
+    retryDelayMs: 1,
+    delay: async () => {},
+    resumeRetryMs: 10,
+    execute: async (job) => {
+      calls.push(job.dress);
+      const error = new Error('gpu busy');
+      error.code = 'gpu_busy';
+      throw error;
+    },
+  });
+  q.enqueue(payload('c', 'a'));
+  await tick();
+  assert.equal(q.snapshot().paused, true);
+  const before = calls.length;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await tick();
+  assert.equal(q.snapshot().paused, true);
+  assert.ok(calls.length > before, `再試行が増えない: ${calls.length} <= ${before}`);
+});
+
 test('comfy_unavailable は消さずに一時停止し、resume で再開する', async () => {
   let ready = false;
   const calls = [];
