@@ -1538,6 +1538,10 @@ function renderCharacterView() {
       }).join('')}</div>`
     : `<p class="empty">${state.dressFolderAll ? '全フォルダに' : 'このフォルダに'}表示条件に合う服はありません。</p>`;
   const stageSrc = state.stageDisplayedSrc || displaySrc;
+  // ステージの重ね表示: 生成中…／要求中…（押してからサーバーのキューへ入るまで）
+  const stageSpinnerText = state.busy
+    ? '生成中…'
+    : (sel && GenerationPending.isPending(char.id, sel) ? '要求中…' : null);
   const dressPromptSettings = sel ? promptSettingsForDress(sel) : { source: 'shared' };
   const characterPromptSettings = state.currentCharacter ? promptSettingsForCharacter(state.currentCharacter) : { source: 'shared' };
   const characterPreset = state.promptSettings.presets.find((preset) => (
@@ -1561,7 +1565,7 @@ function renderCharacterView() {
       <section class="stage">
         <div id="stage" class="stage-image ${state.busy ? 'busy' : ''}">
           ${stageSrc ? `<img src="${stageSrc}" alt="${esc(char.name)}${sel ? ` — ${esc(selectedDressName)}` : ''}" draggable="false" />` : '<p class="empty">画像がありません</p>'}
-          ${state.busy ? '<div class="spinner">生成中…</div>' : ''}
+          ${stageSpinnerText ? `<div class="spinner">${stageSpinnerText}</div>` : ''}
         </div>
       </section>
 
@@ -1745,16 +1749,7 @@ function renderCharacterView() {
   }
 
   const stage = document.getElementById('stage');
-  stage?.classList.toggle('busy', state.busy);
-  const spinner = stage?.querySelector('.spinner');
-  if (state.busy && stage && !spinner) {
-    const newSpinner = document.createElement('div');
-    newSpinner.className = 'spinner';
-    newSpinner.textContent = '生成中…';
-    stage.append(newSpinner);
-  } else if (!state.busy) {
-    spinner?.remove();
-  }
+  if (stage) syncStageSpinner(stage, char.id, sel, state.busy);
 
   const dressGrid = app.querySelector('.dress-grid');
   const dresses = app.querySelector('.dresses');
@@ -2519,12 +2514,30 @@ async function deletePromptPreset(scope) {
 // 生成キュー（サーバーが正本。ここは投影だけ）
 // ---------------------------------------------------------------------------
 
+// ee041ec で削除されたが参照が残っていた（ReferenceError で生成後の表示更新が
+// 止まる原因）。元の定義に戻す。
+function dressNameById(dressId) {
+  return state.catalog?.clothes.find((d) => d.id === dressId)?.name || dressId;
+}
+
+// クリックからサーバーのキューへ入るまでの「要求中」表示の状態
+// （public/generation-pending.js。サーバーの投影が届いた時点で引き継がれる）。
+// 万一古いキャッシュで読めないときも、従来どおりの表示に落とす。
+const GenerationPending = window.GenerationPending ?? {
+  isPending: () => false,
+  size: () => 0,
+  mark: () => {},
+  clear: () => {},
+  reconcile: () => 0,
+};
+
 let serverGenerationJobs = [];
 let serverGenerationCounts = { queued: 0, running: 0, pending: 0, totalActive: 0, recent: 0 };
 let serverGenerationPaused = false;
 let serverGenerationPauseReason = null;
 let generationPollTimer = 0;
 let generationPollInFlight = false;
+let generationRefreshRequested = false;
 let creatingGenerationJob = false;
 const seenGenerationResults = new Set();
 
@@ -2544,32 +2557,59 @@ function queueStatusOf(characterId, dressId) {
     && item.character === characterId
     && item.dress === dressId
   ));
-  if (!job) return null;
-  return job.status === 'running' ? 'running' : 'queued';
+  if (job) return job.status === 'running' ? 'running' : 'queued';
+  // 要求中: 生成ボタンを押してからサーバーのキューへ入るまでのつなぎ
+  // （applyGenerationSnapshot の reconcile がサーバー投影へ引き継ぐ）
+  if (GenerationPending.isPending(characterId, dressId)) return 'requesting';
+  return null;
 }
+
+const QUEUE_BADGE_LABELS = { running: '生成中', queued: '生成待ち', requesting: '要求中' };
 
 function queueBadgeHtml(status) {
   if (!status) return '';
-  return `<span class="dress-state-badge" data-state="${status}">${status === 'running' ? '生成中' : '生成待ち'}</span>`;
+  return `<span class="dress-state-badge" data-state="${status}">${QUEUE_BADGE_LABELS[status] ?? status}</span>`;
 }
 
 function queueInfoText(snapshot) {
-  if (!snapshot.total) return '生成待ち 0件';
-  if (snapshot.paused) {
-    return snapshot.pauseReason === 'gpu_busy'
-      ? `生成待ち ${snapshot.pending}件（GPU使用中により一時停止）`
-      : `生成待ち ${snapshot.pending}件（一時停止中）`;
-  }
-  return `生成待ち ${snapshot.pending}件`;
+  const requesting = GenerationPending.size();
+  const waiting = !snapshot.total
+    ? '生成待ち 0件'
+    : snapshot.paused
+      ? (snapshot.pauseReason === 'gpu_busy'
+        ? `生成待ち ${snapshot.pending}件（GPU使用中により一時停止）`
+        : `生成待ち ${snapshot.pending}件（一時停止中）`)
+      : `生成待ち ${snapshot.pending}件`;
+  return requesting ? `要求中 ${requesting}件・${waiting}` : waiting;
 }
 
 function queueControlsHtml() {
   const snapshot = generationSnapshot();
-  return `<span id="queue-controls" class="queue-controls" ${snapshot.total ? '' : 'data-empty'}>
+  const empty = !snapshot.total && !GenerationPending.size();
+  return `<span id="queue-controls" class="queue-controls" ${empty ? 'data-empty' : ''}>
             <span id="queue-info" class="queue-info" role="status">${esc(queueInfoText(snapshot))}</span>
             <button id="queue-resume" type="button" ${snapshot.paused ? '' : 'disabled'}>キューを再開</button>
             <button id="queue-clear" type="button" ${snapshot.pending ? '' : 'disabled'}>キューを空にする</button>
           </span>`;
+}
+
+// ステージ上の重ね表示。生成中…／要求中…（生成ボタンを押してからサーバーの
+// キューへ入るまで）。どちらも無いときは null を返して外す。
+function syncStageSpinner(stage, characterId, dressId, running) {
+  stage.classList.toggle('busy', running);
+  const text = running
+    ? '生成中…'
+    : (characterId && dressId && GenerationPending.isPending(characterId, dressId) ? '要求中…' : null);
+  const spinner = stage.querySelector('.spinner');
+  if (!text) { spinner?.remove(); return; }
+  if (spinner) {
+    if (spinner.textContent !== text) spinner.textContent = text;
+    return;
+  }
+  const spinnerEl = document.createElement('div');
+  spinnerEl.className = 'spinner';
+  spinnerEl.textContent = text;
+  stage.append(spinnerEl);
 }
 
 function syncQueueUi(snapshot = generationSnapshot()) {
@@ -2582,7 +2622,7 @@ function syncQueueUi(snapshot = generationSnapshot()) {
       if (badge) {
         if (badge.dataset.state === status) return;
         badge.dataset.state = status;
-        badge.textContent = status === 'running' ? '生成中' : '生成待ち';
+        badge.textContent = QUEUE_BADGE_LABELS[status] ?? status;
         return;
       }
       button.insertAdjacentHTML('afterbegin', queueBadgeHtml(status));
@@ -2590,7 +2630,7 @@ function syncQueueUi(snapshot = generationSnapshot()) {
   }
   const controls = document.getElementById('queue-controls');
   if (controls) {
-    if (snapshot.total) controls.removeAttribute('data-empty');
+    if (snapshot.total || GenerationPending.size()) controls.removeAttribute('data-empty');
     else controls.setAttribute('data-empty', '');
     const info = document.getElementById('queue-info');
     if (info) info.textContent = queueInfoText(snapshot);
@@ -2607,61 +2647,63 @@ function syncQueueUi(snapshot = generationSnapshot()) {
       && item.dress === state.selectedDress
     ));
     state.busy = runningHere;
-    stage.classList.toggle('busy', runningHere);
-    const spinner = stage.querySelector('.spinner');
-    if (runningHere && !spinner) {
-      const spinnerEl = document.createElement('div');
-      spinnerEl.className = 'spinner';
-      spinnerEl.textContent = '生成中…';
-      stage.append(spinnerEl);
-    } else if (!runningHere) {
-      spinner?.remove();
-    }
+    syncStageSpinner(stage, characterId, state.selectedDress, runningHere);
   }
 }
 
 function applyGenerationSnapshot(snapshot) {
   if (!snapshot || !Array.isArray(snapshot.jobs)) return;
+  // サーバーのキューに入ったジョブは「要求中」の目印から引き継ぐ（投影が正本になる）
+  GenerationPending.reconcile(snapshot.jobs);
   serverGenerationJobs = snapshot.jobs;
   serverGenerationCounts = snapshot.counts || serverGenerationCounts;
   serverGenerationPaused = Boolean(snapshot.paused);
   serverGenerationPauseReason = snapshot.pauseReason || null;
   let catalogChanged = false;
-  for (const job of snapshot.jobs) {
-    if ((job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled') || seenGenerationResults.has(job.id)) continue;
-    seenGenerationResults.add(job.id);
-    if (job.status !== 'completed' || !job.result?.file) {
-      if (job.status === 'failed' && state.currentCharacter === job.character) {
-        setStatus(`生成失敗（${dressNameById(job.dress)}）: ${job.error?.message || '不明なエラー'}`);
+  try {
+    for (const job of snapshot.jobs) {
+      if ((job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled') || seenGenerationResults.has(job.id)) continue;
+      seenGenerationResults.add(job.id);
+      if (job.status !== 'completed' || !job.result?.file) {
+        if (job.status === 'failed' && state.currentCharacter === job.character) {
+          setStatus(`生成失敗（${dressNameById(job.dress)}）: ${job.error?.message || '不明なエラー'}`);
+        }
+        continue;
       }
-      continue;
-    }
-    const char = findCharacter(job.character);
-    if (!char) continue;
-    const dressId = job.dress;
-    if (!generatedVersions(char, dressId).some((version) => version.url === job.result.url)) {
-      char.generated[dressId] = [
-        { file: job.result.file, url: job.result.url, createdAt: job.result.createdAt },
-        ...generatedVersions(char, dressId),
-      ];
-      catalogChanged = true;
-    }
-    if (state.currentCharacter === char.id) {
-      state.selectedGenerated[dressId] = job.result.url;
-      if (job.fromEditor && state.selectedDress === dressId) {
-        state.dressPromptBaseline = state.dressPrompt;
-        state.characterPromptBaseline = state.characterPrompt;
-        state.promptBaseline = state.prompt;
+      const char = findCharacter(job.character);
+      if (!char) continue;
+      const dressId = job.dress;
+      if (!generatedVersions(char, dressId).some((version) => version.url === job.result.url)) {
+        char.generated[dressId] = [
+          { file: job.result.file, url: job.result.url, createdAt: job.result.createdAt },
+          ...generatedVersions(char, dressId),
+        ];
+        catalogChanged = true;
       }
+      if (state.currentCharacter === char.id) {
+        state.selectedGenerated[dressId] = job.result.url;
+        if (job.fromEditor && state.selectedDress === dressId) {
+          state.dressPromptBaseline = state.dressPrompt;
+          state.characterPromptBaseline = state.characterPrompt;
+          state.promptBaseline = state.prompt;
+        }
+      }
+      setStatus(`${dressNameById(dressId)}: 生成しました${job.result.mock ? '（mock）' : '（ComfyUI）'}`);
     }
-    setStatus(`${dressNameById(dressId)}: 生成しました${job.result.mock ? '（mock）' : '（ComfyUI）'}`);
+  } finally {
+    // ジョブの処理で例外が出ても投影（バッジ・スピナー）は合わせる
+    syncQueueUi();
+    if (catalogChanged && state.currentCharacter) renderCharacterView();
   }
-  syncQueueUi();
-  if (catalogChanged && state.currentCharacter) renderCharacterView();
 }
 
 async function refreshGenerationJobs() {
-  if (generationPollInFlight) return;
+  if (generationPollInFlight) {
+    // 実行中の更新要求は、ジョブ投入前に取ったスナップショットだと新ジョブが
+    // 入らない。終わった直後にすぐに取り直す。
+    generationRefreshRequested = true;
+    return;
+  }
   generationPollInFlight = true;
   try {
     const snapshot = await api('/api/generation-jobs');
@@ -2671,16 +2713,33 @@ async function refreshGenerationJobs() {
   } finally {
     generationPollInFlight = false;
     clearTimeout(generationPollTimer);
-    generationPollTimer = setTimeout(refreshGenerationJobs, serverGenerationCounts.totalActive ? 2000 : 10000);
+    if (generationRefreshRequested) {
+      generationRefreshRequested = false;
+      generationPollTimer = setTimeout(refreshGenerationJobs, 0);
+    } else {
+      generationPollTimer = setTimeout(refreshGenerationJobs, serverGenerationCounts.totalActive ? 2000 : 10000);
+    }
   }
 }
 
+// 生成の POST が返ってこないまま「要求中」の目印と連打防止の旗が残り続けるのを
+// 防ぐ。30 秒でabort する。サーバー側で投入済みだった場合は投影（reconcile）が
+// 表示を引き継ぐ。
+const GENERATION_REQUEST_TIMEOUT_MS = 30000;
+
 async function createGenerationJob(payload) {
-  return api('/api/generate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GENERATION_REQUEST_TIMEOUT_MS);
+  try {
+    return await api('/api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function resumeGenerationQueue() {
@@ -2724,6 +2783,11 @@ async function requestGeneration(char, dressId, { force = false, variantId = nul
     return;
   }
   creatingGenerationJob = true;
+  // 押した瞬間から「要求中」のバッジとステータスを出す。サーバーの投影が届くまで
+  // （applyGenerationSnapshot の reconcile）この表示が続く。
+  GenerationPending.mark(char.id, dressId);
+  setStatus(`要求中: ${dressNameById(dressId)} をサーバーのキューへ送っています…`);
+  syncQueueUi();
   try {
     const res = await createGenerationJob({
       character: char.id,
@@ -2738,6 +2802,7 @@ async function requestGeneration(char, dressId, { force = false, variantId = nul
       fromEditor: !promptParts,
     });
     if (res.status === 'existing') {
+      GenerationPending.clear(char.id, dressId);
       await refreshCatalog();
       if (state.currentCharacter === char.id) {
         state.selectedGenerated[dressId] = res.url;
@@ -2756,9 +2821,13 @@ async function requestGeneration(char, dressId, { force = false, variantId = nul
     }
     await refreshGenerationJobs();
   } catch (error) {
-    setStatus(`生成待ちに追加できませんでした: ${error.message}`);
+    GenerationPending.clear(char.id, dressId);
+    setStatus(error?.name === 'AbortError'
+      ? `${dressNameById(dressId)} の要求がタイムアウトしました。キューの状態を確認して、もう一度押してください`
+      : `生成待ちに追加できませんでした: ${error.message}`);
   } finally {
     creatingGenerationJob = false;
+    syncQueueUi();
   }
 }
 
@@ -2782,7 +2851,11 @@ async function generateAll() {
   let existing = 0;
   let failed = 0;
   try {
-    for (const dress of missing) {
+    for (const [index, dress] of missing.entries()) {
+      // 送っている間も「要求中」のバッジを出し続ける（投影への引き継ぎは reconcile）
+      GenerationPending.mark(char.id, dress.id);
+      setStatus(`要求中: ${dress.name} をサーバーのキューへ送っています… (${index + 1}/${missing.length})`);
+      syncQueueUi();
       try {
         const res = await createGenerationJob({
           character: char.id,
@@ -2797,14 +2870,18 @@ async function generateAll() {
           fromEditor: false,
         });
         if (res.status === 'duplicate') duplicates += 1;
-        else if (res.status === 'existing') existing += 1;
-        else added += 1;
+        else if (res.status === 'existing') {
+          existing += 1;
+          GenerationPending.clear(char.id, dress.id);
+        } else added += 1;
       } catch {
         failed += 1;
+        GenerationPending.clear(char.id, dress.id);
       }
     }
   } finally {
     creatingGenerationJob = false;
+    syncQueueUi();
   }
   await refreshGenerationJobs();
   const bits = [];

@@ -616,7 +616,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   border-radius: 3px;
 }
 .card.dress { position: relative; }
-/* 服カードの画像に重ねる「生成中／生成待ち」バッジ。position: absolute なのでカードの大きさは変わらない。
+/* 服カードの画像に重ねる「要求中／生成中／生成待ち」バッジ。position: absolute なのでカードの大きさは変わらない。
    メイン画像側の表示も同じバッジを使い回せるよう、data-state で見た目だけ切り替える */
 .dress-state-badge {
   position: absolute;
@@ -634,6 +634,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   pointer-events: none;
 }
 .dress-state-badge[data-state="running"] { background: var(--link); animation: pulse 1.2s ease-in-out infinite; }
+/* 要求中: 生成ボタンを押してからサーバーのキューへ入るまで（ amber は両テーマで白文字が読める固定色） */
+.dress-state-badge[data-state="requesting"] { background: #b45309; animation: pulse 1.2s ease-in-out infinite; }
 .card.dress .meta { margin-top: 3px; font-size: 11px; }
 .card.dress .meta strong { margin-bottom: 1px; overflow-wrap: anywhere; }
 .card.dress .dress-group-tag {
