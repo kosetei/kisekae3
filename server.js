@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import './lib/load-env.js'; // .env を読む (他の lib が env を読む前に実行する)
 import { estimateSleep, noteGenerationFinished } from './lib/sleep-estimate.js';
-import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, collectImage, isMockGenerator, sendWakeOnLan, submitImage, getDefaultPrompt, getDefaultSeed, submitVideoJob, collectVideoJob, getDefaultVideoPrompt, getDefaultVideoSeconds } from './lib/generator.js';
+import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, collectImage, isMockGenerator, sendWakeOnLan, submitImage, getDefaultPrompt, getDefaultSeed, submitVideoJob, collectVideoJob, getDefaultVideoPrompt, getDefaultVideoPromptParts, getDefaultVideoSeconds, assembleVideoPrompt, splitVideoPrompt } from './lib/generator.js';
 import { createGenerationJobQueue } from './lib/generation-job-queue.js';
 import { ensureAndWait, ensureStatus, isEnsureInProgress, launcherConfig, startEnsure } from './lib/comfyui-launcher.js';
 import { extendPcSleep, readPcSleep } from './lib/pc-power.js';
@@ -710,6 +710,48 @@ function scanCatalog() {
   return result;
 }
 
+function hasVideoPartFields(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && (
+    Object.hasOwn(value, 'description') || Object.hasOwn(value, 'soundscape') || Object.hasOwn(value, 'music')
+  );
+}
+
+function normalizeVideoParts(value, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalidPromptSettings(`Invalid video prompt parts for ${label}`);
+  }
+  const parts = {};
+  for (const key of ['description', 'soundscape', 'music']) {
+    const text = value[key] === undefined ? '' : value[key];
+    if (typeof text !== 'string' || text.length > 10000) {
+      throw invalidPromptSettings(`Invalid video prompt parts for ${label}`);
+    }
+    parts[key] = text;
+  }
+  return parts;
+}
+
+function videoPartsFromPreset(preset) {
+  if (hasVideoPartFields(preset)) return normalizeVideoParts(preset, 'preset');
+  if (typeof preset.prompt === 'string') return splitVideoPrompt(preset.prompt);
+  throw invalidPromptSettings('Invalid prompt preset');
+}
+
+function videoPartsFromLegacy(parts, promptText, label) {
+  if (hasVideoPartFields(parts)) return normalizeVideoParts(parts, label);
+  if (typeof promptText === 'string') return splitVideoPrompt(promptText);
+  throw invalidPromptSettings(`Invalid video prompt parts for ${label}`);
+}
+
+function videoPartsFromAnimateBody(body) {
+  if (!hasVideoPartFields(body)) return null;
+  return normalizeVideoParts({
+    description: body.description,
+    soundscape: body.soundscape,
+    music: body.music,
+  }, 'animate');
+}
+
 function invalidPromptSettings(message) {
   const error = new Error(message);
   error.statusCode = 400;
@@ -730,13 +772,29 @@ function validatePromptSettings(value) {
     if (!preset || typeof preset !== 'object' || typeof preset.id !== 'string' || !SAFE_ID.test(preset.id)
       || presetIds.has(preset.id) || typeof preset.name !== 'string'
       || !preset.name.trim() || preset.name.length > 100
-      || typeof preset.prompt !== 'string'
-      || preset.prompt.length > (preset.scope === 'video' ? 20000 : 10000)
       || (preset.scope !== undefined && !['character', 'dress', 'video'].includes(preset.scope))) {
       throw invalidPromptSettings('Invalid prompt preset');
     }
+    const scope = preset.scope ?? 'dress';
     presetIds.add(preset.id);
-    return { id: preset.id, name: preset.name.trim(), prompt: preset.prompt, scope: preset.scope ?? 'dress' };
+    if (scope === 'video') {
+      const parts = videoPartsFromPreset(preset);
+      const prompt = assembleVideoPrompt(parts) || (typeof preset.prompt === 'string' ? preset.prompt : '');
+      if (prompt.length > 20000) throw invalidPromptSettings('Invalid prompt preset');
+      return {
+        id: preset.id,
+        name: preset.name.trim(),
+        prompt,
+        scope,
+        description: parts.description,
+        soundscape: parts.soundscape,
+        music: parts.music,
+      };
+    }
+    if (typeof preset.prompt !== 'string' || preset.prompt.length > 10000) {
+      throw invalidPromptSettings('Invalid prompt preset');
+    }
+    return { id: preset.id, name: preset.name.trim(), prompt: preset.prompt, scope };
   });
 
   function normalizePromptEntry(entries, label, scope) {
@@ -790,11 +848,17 @@ function validatePromptSettings(value) {
   if (videoInput.savedPrompt !== undefined && (typeof videoInput.savedPrompt !== 'string' || videoInput.savedPrompt.length > 20000)) {
     throw invalidPromptSettings('Invalid saved prompt for video');
   }
+  const saved = videoInput.saved !== undefined || videoInput.savedPrompt !== undefined
+    ? videoPartsFromLegacy(videoInput.saved, videoInput.savedPrompt, 'saved video prompt')
+    : undefined;
+  const last = videoInput.last !== undefined || videoInput.lastPrompt !== undefined
+    ? videoPartsFromLegacy(videoInput.last, videoInput.lastPrompt, 'last video prompt')
+    : undefined;
   const video = {
     source: videoSource,
     ...(videoSource === 'preset' ? { presetId: videoInput.presetId } : {}),
-    ...(videoInput.lastPrompt !== undefined ? { lastPrompt: videoInput.lastPrompt } : {}),
-    ...(videoInput.savedPrompt !== undefined ? { savedPrompt: videoInput.savedPrompt } : {}),
+    ...(saved ? { saved, savedPrompt: assembleVideoPrompt(saved) } : {}),
+    ...(last ? { last, lastPrompt: assembleVideoPrompt(last) } : {}),
   };
 
   return { presets, clothes, characters, video };
@@ -945,9 +1009,11 @@ async function handleAnimate(res, body) {
   if (!image) return json(res, 404, { error: 'generated image not found' });
   const imagePath = path.join(STORE_DIR, 'generated', request.character, image.file);
 
-  const prompt = typeof body?.prompt === 'string' && body.prompt.trim()
-    ? body.prompt
-    : getDefaultVideoPrompt();
+  const parts = videoPartsFromAnimateBody(body);
+  const assembled = parts ? assembleVideoPrompt(parts) : '';
+  const prompt = assembled
+    || (typeof body?.prompt === 'string' && body.prompt.trim() ? body.prompt : '')
+    || getDefaultVideoPrompt();
   if (prompt.length > 20000) return json(res, 400, { error: 'prompt too long' });
 
   const defaultSeconds = getDefaultVideoSeconds();
@@ -984,6 +1050,7 @@ async function handleAnimate(res, body) {
     try {
       const promptSettings = readPromptSettings();
       promptSettings.video ??= { source: 'default' };
+      promptSettings.video.last = parts && assembled ? parts : splitVideoPrompt(prompt);
       promptSettings.video.lastPrompt = prompt;
       writePromptSettings(promptSettings);
     } catch (error) {
@@ -1762,6 +1829,7 @@ const server = http.createServer(async (req, res) => {
         prompt: getDefaultPrompt(),
         seed: getDefaultSeed(),
         videoPrompt: getDefaultVideoPrompt(),
+        videoPromptParts: getDefaultVideoPromptParts(),
         videoSeconds: getDefaultVideoSeconds(),
       });
     }

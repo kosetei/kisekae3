@@ -58,7 +58,7 @@ const state = {
   dressFolder: '',
   dressFolderAll: false,
   // auto は ComfyUI の状態で「すべて」/「生成済みだけ」を切り替える。明示的に選んだ値は auto を選び直すまで尊重する
-  dressFilter: ['auto', 'all', 'generated', 'ungenerated'].includes(savedDressFilter) ? savedDressFilter : 'auto',
+  dressFilter: ['auto', 'all', 'generated', 'ungenerated', 'video'].includes(savedDressFilter) ? savedDressFilter : 'auto',
   clothesSort: savedClothesSort,
   clothesRandomIds: [],
   comfyui: loadCachedComfyuiStatus(),
@@ -89,9 +89,11 @@ const state = {
   dressPrompt: '',
   dressPromptBaseline: '',
   defaultPrompt: '',
-  videoPrompt: '',
-  videoPromptBaseline: '',
+  videoParts: { description: '', soundscape: '', music: '' },
+  videoPartsBaseline: { description: '', soundscape: '', music: '' },
+  defaultVideoParts: { description: '', soundscape: '', music: '' },
   defaultVideoPrompt: '',
+  selectedVideo: {},
   promptSettings: { presets: [], clothes: {}, characters: {}, video: { source: 'default' } },
   seed: 0,
   disableLora: false,
@@ -320,7 +322,7 @@ function generationAvailability(comfyui = state.comfyui) {
   return { available: true, startable: false, canPress: true, reason: '' };
 }
 
-const DRESS_FILTER_LABELS = { all: 'すべて', generated: '生成済みだけ', ungenerated: '未生成だけ' };
+const DRESS_FILTER_LABELS = { all: 'すべて', generated: '生成済みだけ', ungenerated: '未生成だけ', video: '動画ありだけ' };
 
 // 実際に効いている服フィルタ。auto のときは ComfyUI の状態から決める
 function effectiveDressFilter() {
@@ -441,10 +443,76 @@ function promptForSettings(settings, fallbackPrompt) {
   return fallbackPrompt;
 }
 
+function cloneVideoParts(parts) {
+  return {
+    description: String(parts?.description || ''),
+    soundscape: String(parts?.soundscape || ''),
+    music: String(parts?.music || ''),
+  };
+}
+
+function sameVideoParts(left, right) {
+  const a = cloneVideoParts(left);
+  const b = cloneVideoParts(right);
+  return a.description === b.description && a.soundscape === b.soundscape && a.music === b.music;
+}
+
+function splitVideoPrompt(prompt) {
+  const text = String(prompt || '').replace(/\r\n/g, '\n');
+  const parts = { description: '', soundscape: '', music: '' };
+  const markers = [
+    ['description', 'integrated_multimodal_description:'],
+    ['soundscape', 'overall_soundscape:'],
+    ['music', 'non_diegetic_music:'],
+  ];
+  const found = markers
+    .map(([key, label]) => ({ key, label, index: text.indexOf(label) }))
+    .filter((item) => item.index >= 0)
+    .sort((a, b) => a.index - b.index);
+  if (!found.length) {
+    parts.description = text.trim();
+    return parts;
+  }
+  for (let i = 0; i < found.length; i += 1) {
+    const start = found[i].index + found[i].label.length;
+    const end = i + 1 < found.length ? found[i + 1].index : text.length;
+    parts[found[i].key] = text.slice(start, end).trim();
+  }
+  return parts;
+}
+
+function assembleVideoPrompt(parts) {
+  const description = String(parts?.description || '').trim();
+  const soundscape = String(parts?.soundscape || '').trim();
+  const music = String(parts?.music || '').trim();
+  const sections = [];
+  if (description) sections.push(`integrated_multimodal_description: ${description}`);
+  if (soundscape) sections.push(`overall_soundscape: ${soundscape}`);
+  if (music) sections.push(`non_diegetic_music: ${music}`);
+  if (!sections.length) return '';
+  return `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n${sections.join('\n\n')}`;
+}
+
+function videoPartsFromPreset(preset) {
+  if (!preset) return cloneVideoParts(state.defaultVideoParts);
+  if (preset.description !== undefined || preset.soundscape !== undefined || preset.music !== undefined) {
+    return cloneVideoParts(preset);
+  }
+  return splitVideoPrompt(preset.prompt || '');
+}
+
+function videoPartsFromSettingsEntry(parts, promptText) {
+  if (parts && (parts.description !== undefined || parts.soundscape !== undefined || parts.music !== undefined)) {
+    return cloneVideoParts(parts);
+  }
+  if (typeof promptText === 'string') return splitVideoPrompt(promptText);
+  return cloneVideoParts(state.defaultVideoParts);
+}
+
 function isPromptDirty() {
   return state.characterPrompt !== state.characterPromptBaseline
     || state.dressPrompt !== state.dressPromptBaseline
-    || state.videoPrompt !== state.videoPromptBaseline;
+    || !sameVideoParts(state.videoParts, state.videoPartsBaseline);
 }
 
 async function persistPromptSettings() {
@@ -503,20 +571,22 @@ async function savePromptForCurrentDress() {
 
 async function savePromptForVideo() {
   const previous = state.promptSettings.video;
-  const previousBaseline = state.videoPromptBaseline;
+  const previousBaseline = cloneVideoParts(state.videoPartsBaseline);
+  const saved = cloneVideoParts(state.videoParts);
   state.promptSettings.video = {
     ...(state.promptSettings.video || { source: 'default' }),
     source: 'saved',
-    savedPrompt: state.videoPrompt,
+    saved,
+    savedPrompt: assembleVideoPrompt(saved),
   };
   try {
     await persistPromptSettings();
-    state.videoPromptBaseline = state.videoPrompt;
+    state.videoPartsBaseline = cloneVideoParts(saved);
     setStatus('動画用プロンプトを保存しました');
     return true;
   } catch (error) {
     state.promptSettings.video = previous;
-    state.videoPromptBaseline = previousBaseline;
+    state.videoPartsBaseline = previousBaseline;
     setStatus(`プロンプト保存失敗: ${error.message}`);
     return false;
   }
@@ -526,22 +596,22 @@ function applyVideoPromptFromSettings() {
   const settings = state.promptSettings.video || { source: 'default' };
   if (settings.source === 'preset') {
     const preset = state.promptSettings.presets.find((item) => item.id === settings.presetId && item.scope === 'video');
-    state.videoPrompt = preset?.prompt ?? state.defaultVideoPrompt;
-  } else if (settings.source === 'saved' && settings.savedPrompt !== undefined) {
-    state.videoPrompt = settings.savedPrompt;
-  } else if (settings.source === 'last' && settings.lastPrompt !== undefined) {
-    state.videoPrompt = settings.lastPrompt;
+    state.videoParts = videoPartsFromPreset(preset);
+  } else if (settings.source === 'saved' && (settings.saved || settings.savedPrompt !== undefined)) {
+    state.videoParts = videoPartsFromSettingsEntry(settings.saved, settings.savedPrompt);
+  } else if (settings.source === 'last' && (settings.last || settings.lastPrompt !== undefined)) {
+    state.videoParts = videoPartsFromSettingsEntry(settings.last, settings.lastPrompt);
   } else {
-    state.videoPrompt = state.defaultVideoPrompt;
+    state.videoParts = cloneVideoParts(state.defaultVideoParts);
   }
-  state.videoPromptBaseline = state.videoPrompt;
+  state.videoPartsBaseline = cloneVideoParts(state.videoParts);
 }
 
 async function changeVideoPromptSource(event) {
   const value = event.target.value;
   const previousSettings = JSON.stringify(state.promptSettings);
-  const previousPrompt = state.videoPrompt;
-  const previousBaseline = state.videoPromptBaseline;
+  const previousParts = cloneVideoParts(state.videoParts);
+  const previousBaseline = cloneVideoParts(state.videoPartsBaseline);
   const settings = { ...(state.promptSettings.video || { source: 'default' }) };
   if (value.startsWith('preset:')) {
     settings.source = 'preset';
@@ -551,23 +621,27 @@ async function changeVideoPromptSource(event) {
       setStatus('選択したプリセットが見つかりません');
       return;
     }
-    state.videoPrompt = preset.prompt;
+    state.videoParts = videoPartsFromPreset(preset);
   } else {
     settings.source = value;
     delete settings.presetId;
-    if (value === 'saved' && settings.savedPrompt !== undefined) state.videoPrompt = settings.savedPrompt;
-    else if (value === 'last' && settings.lastPrompt !== undefined) state.videoPrompt = settings.lastPrompt;
-    else state.videoPrompt = state.defaultVideoPrompt;
+    if (value === 'saved' && (settings.saved || settings.savedPrompt !== undefined)) {
+      state.videoParts = videoPartsFromSettingsEntry(settings.saved, settings.savedPrompt);
+    } else if (value === 'last' && (settings.last || settings.lastPrompt !== undefined)) {
+      state.videoParts = videoPartsFromSettingsEntry(settings.last, settings.lastPrompt);
+    } else {
+      state.videoParts = cloneVideoParts(state.defaultVideoParts);
+    }
   }
   state.promptSettings.video = settings;
   try {
     await persistPromptSettings();
-    state.videoPromptBaseline = state.videoPrompt;
+    state.videoPartsBaseline = cloneVideoParts(state.videoParts);
     renderCharacterView();
   } catch (error) {
     state.promptSettings = JSON.parse(previousSettings);
-    state.videoPrompt = previousPrompt;
-    state.videoPromptBaseline = previousBaseline;
+    state.videoParts = previousParts;
+    state.videoPartsBaseline = previousBaseline;
     setStatus(`設定保存失敗: ${error.message}`);
     renderCharacterView();
   }
@@ -581,7 +655,7 @@ async function confirmPromptSaveBeforeLeaving() {
   try {
     if (state.characterPrompt !== state.characterPromptBaseline && !await savePromptForCurrentCharacter()) return false;
     if (state.dressPrompt !== state.dressPromptBaseline && !await savePromptForCurrentDress()) return false;
-    if (state.videoPrompt !== state.videoPromptBaseline && !await savePromptForVideo()) return false;
+    if (!sameVideoParts(state.videoParts, state.videoPartsBaseline) && !await savePromptForVideo()) return false;
     return true;
   } catch (error) {
     setStatus(`プロンプト保存失敗: ${error.message}`);
@@ -1593,6 +1667,7 @@ function renderCharacterView() {
     const done = generatedVersions(char, dress.id).length > 0;
     if (dressFilter.filter === 'generated') return done;
     if (dressFilter.filter === 'ungenerated') return !done;
+    if (dressFilter.filter === 'video') return dressHasVideo(char, dress.id);
     return true;
   };
   // 選択中の服は条件に当てはまらない場合でも一覧に残し、現在の表示とのズレを防ぐ
@@ -1668,6 +1743,7 @@ function renderCharacterView() {
             <option value="all" ${state.dressFilter === 'all' ? 'selected' : ''}>すべて</option>
             <option value="generated" ${state.dressFilter === 'generated' ? 'selected' : ''}>生成済みだけ</option>
             <option value="ungenerated" ${state.dressFilter === 'ungenerated' ? 'selected' : ''}>未生成だけ</option>
+            <option value="video" ${state.dressFilter === 'video' ? 'selected' : ''}>動画ありだけ</option>
           </select>
           ${clothesSortSelectHtml('dress-sort')}
           <span class="dress-filter-count">表示 ${visibleDresses.length}件 / ${scopeLabel} ${scopedDresses.length}件（生成済み ${scopedGeneratedCount}件）</span>
@@ -1738,9 +1814,10 @@ function renderCharacterView() {
                   else if (job?.status === 'queued') parts.push(`<span class="badge" style="background:#555;color:#fff;">動画待ち${job.seconds ? ` ${esc(job.seconds)}秒` : ''}</span>`);
                   else if (job?.status === 'failed') parts.push('<span class="badge" style="background:#8a2a2a;color:#fff;">動画失敗</span>');
                   if (count > 0) parts.push(`<span class="badge" style="background:#1f6a3a;color:#fff;">動画あり ${count}件</span>`);
-                  const link = vids.length ? `<a class="button-link" href="${esc(vids[0].url)}" target="_blank" rel="noopener">動画を見る</a>` : (count > 0 ? '<span class="hint">（開くときは再読込後に表示）</span>' : '');
-                  if (!parts.length && !link) return '';
-                  return `<div class="generated-image-actions">${parts.join(' ')} ${link}</div>`;
+                  const viewer = videoViewerHtml(version.file, vids);
+                  const pending = !vids.length && count > 0 ? '<span class="hint">動画一覧を読み込み中…</span>' : '';
+                  if (!parts.length && !viewer && !pending) return '';
+                  return `<div class="generated-image-actions">${parts.join(' ')} ${pending}</div>${viewer}`;
                 })()}
               </article>`).join('')}
           </div>` : '<p class="empty">この服の生成画像はまだありません。</p>'}
@@ -1788,13 +1865,20 @@ function renderCharacterView() {
           ${queueControlsHtml()}
         </div>
         <section class="prompt-settings">
-          <label for="video-prompt">動画のプロンプト</label>
-          <textarea id="video-prompt" rows="8" maxlength="20000">${esc(state.videoPrompt)}</textarea>
+          <label for="video-description">映像・動き・カメラ</label>
+          <textarea id="video-description" rows="6" maxlength="10000">${esc(state.videoParts.description)}</textarea>
+          <p class="hint">integrated_multimodal_description。参照画像の指定文は生成時に自動で先頭へ付きます。</p>
+          <label for="video-soundscape">環境音・効果音</label>
+          <textarea id="video-soundscape" rows="3" maxlength="10000">${esc(state.videoParts.soundscape)}</textarea>
+          <p class="hint">overall_soundscape</p>
+          <label for="video-music">BGM</label>
+          <textarea id="video-music" rows="3" maxlength="10000">${esc(state.videoParts.music)}</textarea>
+          <p class="hint">non_diegetic_music。3項目は分けて保存し、動画生成のときに1つのプロンプトへ組み立てます。</p>
           <label for="video-prompt-source">動画で使うプロンプト</label>
           <select id="video-prompt-source">
             <option value="default" ${(state.promptSettings.video?.source ?? 'default') === 'default' ? 'selected' : ''}>ワークフロー既定</option>
-            ${state.promptSettings.video?.savedPrompt !== undefined ? `<option value="saved" ${state.promptSettings.video?.source === 'saved' ? 'selected' : ''}>保存した動画プロンプト</option>` : ''}
-            ${state.promptSettings.video?.lastPrompt !== undefined ? `<option value="last" ${state.promptSettings.video?.source === 'last' ? 'selected' : ''}>最後に使った動画プロンプト</option>` : ''}
+            ${state.promptSettings.video?.saved || state.promptSettings.video?.savedPrompt !== undefined ? `<option value="saved" ${state.promptSettings.video?.source === 'saved' ? 'selected' : ''}>保存した動画プロンプト</option>` : ''}
+            ${state.promptSettings.video?.last || state.promptSettings.video?.lastPrompt !== undefined ? `<option value="last" ${state.promptSettings.video?.source === 'last' ? 'selected' : ''}>最後に使った動画プロンプト</option>` : ''}
             ${state.promptSettings.presets.filter((preset) => preset.scope === 'video').map((preset) => `
               <option value="preset:${esc(preset.id)}" ${state.promptSettings.video?.source === 'preset' && state.promptSettings.video?.presetId === preset.id ? 'selected' : ''}>プリセット: ${esc(preset.name)}</option>`).join('')}
           </select>
@@ -1806,7 +1890,7 @@ function renderCharacterView() {
             <button id="update-video-preset" type="button" ${state.promptSettings.presets.some((preset) => preset.scope === 'video' && preset.id === state.promptSettings.video?.presetId && state.promptSettings.video?.source === 'preset') ? '' : 'disabled'}>選択中を更新</button>
             <button id="delete-video-preset" type="button" ${state.promptSettings.presets.some((preset) => preset.scope === 'video' && preset.id === state.promptSettings.video?.presetId && state.promptSettings.video?.source === 'preset') ? '' : 'disabled'}>選択中を削除</button>
           </div>
-          <p class="hint">空欄のまま動画を作ると、ワークフロー既定のプロンプトを使います。プリセットは画像生成と同じように保存して選べます。</p>
+          <p class="hint">3項目とも空欄のまま動画を作ると、ワークフロー既定を使います。保存とプリセットは3項目をまとめて覚えます。</p>
         </section>
         ${generation.reason ? `<p id="generation-unavailable" class="hint generation-unavailable">${esc(generation.reason)}</p>` : ''}
         <section class="seed-settings">
@@ -1958,6 +2042,9 @@ function renderCharacterView() {
   app.querySelectorAll('[data-animate-image]').forEach((button) => {
     button.addEventListener('click', () => animateGeneratedImage(button.dataset.animateImage));
   });
+  app.querySelectorAll('[data-play-video]').forEach((button) => {
+    button.addEventListener('click', () => playGeneratedVideo(button.dataset.videoFile, button.dataset.playVideo, button));
+  });
   app.querySelectorAll('[data-delete-image]').forEach((button) => {
     button.addEventListener('click', () => deleteGeneratedImage(button.dataset.deleteImage));
   });
@@ -1994,9 +2081,11 @@ function renderCharacterView() {
     state.dressPrompt = event.target.value;
     syncCombinedPrompt();
   });
-  document.getElementById('video-prompt')?.addEventListener('input', (event) => {
-    state.videoPrompt = event.target.value;
-  });
+  for (const [id, key] of [['video-description', 'description'], ['video-soundscape', 'soundscape'], ['video-music', 'music']]) {
+    document.getElementById(id)?.addEventListener('input', (event) => {
+      state.videoParts[key] = event.target.value;
+    });
+  }
   document.getElementById('character-prompt-source')?.addEventListener('change', changeCharacterPromptSource);
   document.getElementById('prompt-source').addEventListener('change', changePromptSource);
   document.getElementById('save-character-prompt').addEventListener('click', savePromptForCurrentCharacter);
@@ -2492,14 +2581,24 @@ async function animateGeneratedImage(file) {
   const dress = state.selectedDress;
   if (!character || !dress || !file) return;
   const seconds = Number.isFinite(Number(state.videoSeconds)) ? Math.min(15, Math.max(1, Math.round(Number(state.videoSeconds)))) : 5;
-  const prompt = state.videoPrompt.trim();
+  const parts = assembleVideoPrompt(state.videoParts)
+    ? cloneVideoParts(state.videoParts)
+    : cloneVideoParts(state.defaultVideoParts);
   setStatus(`動画生成を要求中…（${seconds}秒）`);
   renderCharacterView();
   try {
     const res = await fetch('/api/animate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ character, dress, file, seconds, ...(prompt ? { prompt } : {}) }),
+      body: JSON.stringify({
+        character,
+        dress,
+        file,
+        seconds,
+        description: parts.description,
+        soundscape: parts.soundscape,
+        music: parts.music,
+      }),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
@@ -2508,7 +2607,8 @@ async function animateGeneratedImage(file) {
       setStatus('この画像の動画生成はすでに待機中/実行中です');
     } else {
       state.promptSettings.video ??= { source: 'default' };
-      state.promptSettings.video.lastPrompt = prompt || state.defaultVideoPrompt;
+      state.promptSettings.video.last = parts;
+      state.promptSettings.video.lastPrompt = assembleVideoPrompt(parts) || state.defaultVideoPrompt;
       setStatus('動画生成を受け付けました（サーバー側キューに追加）');
     }
     await refreshAnimateJobs();
@@ -2619,6 +2719,40 @@ function dressHasVideo(char, dressId) {
   return versions.some((v) => (state.videoSummary[v.file] || 0) > 0 || (state.videoList[v.file] || []).length > 0);
 }
 
+function videoTimeLabel(video, index) {
+  const date = new Date(video.createdAt);
+  const formatted = Number.isNaN(date.getTime()) ? '日時不明' : date.toLocaleString('ja-JP');
+  return index === 0 ? `最新 — ${formatted}` : formatted;
+}
+
+function videoViewerHtml(file, vids) {
+  if (!vids.length) return '';
+  const selectedUrl = vids.some((video) => video.url === state.selectedVideo[file])
+    ? state.selectedVideo[file]
+    : vids[0].url;
+  return `<div class="generated-video-viewer">
+    <video controls preload="metadata" src="${esc(selectedUrl)}" data-video-player="${esc(file)}"></video>
+    <div class="generated-video-list">
+      ${vids.map((video, index) => `
+        <button type="button" class="${video.url === selectedUrl ? 'active' : ''}" data-play-video="${esc(video.url)}" data-video-file="${esc(file)}">${esc(videoTimeLabel(video, index))}</button>
+        <a class="button-link" href="${esc(video.url)}" target="_blank" rel="noopener">開く</a>`).join('')}
+    </div>
+  </div>`;
+}
+
+function playGeneratedVideo(file, url, button) {
+  if (!file || !url) return;
+  state.selectedVideo[file] = url;
+  const player = document.querySelector(`[data-video-player="${String(file).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`);
+  if (player) {
+    player.src = url;
+    player.play().catch(() => {});
+  }
+  button?.closest('.generated-video-list')?.querySelectorAll('[data-play-video]').forEach((item) => {
+    item.classList.toggle('active', item === button);
+  });
+}
+
 function dressVideoJobStatus(char, dressId) {
   const versions = generatedVersions(char, dressId);
   let hasQueued = false;
@@ -2639,8 +2773,9 @@ async function loadVideoListsForCurrentSelection() {
   for (const v of versions) {
     const knownCount = state.videoSummary[v.file] || 0;
     const loaded = state.videoList[v.file];
-    // 未取得、または要約では動画ありなのに手元リストが空なら再取得
-    if (loaded && !(knownCount > 0 && loaded.length === 0)) continue;
+    // 未取得、件数不一致、または要約では動画ありなのに手元リストが空なら再取得
+    if (loaded && loaded.length === knownCount) continue;
+    if (loaded && knownCount === 0) continue;
     await refreshVideoList(char.id, v.file);
     changed = true;
   }
@@ -2772,8 +2907,8 @@ function promptPresetUi(scope) {
     return {
       nameInputId: 'video-preset-name',
       saveButtonId: 'save-video-preset',
-      prompt: () => state.videoPrompt,
-      markSaved: () => { state.videoPromptBaseline = state.videoPrompt; },
+      prompt: () => assembleVideoPrompt(state.videoParts),
+      markSaved: () => { state.videoPartsBaseline = cloneVideoParts(state.videoParts); },
       label: '動画',
     };
   }
@@ -2803,12 +2938,20 @@ async function savePromptPreset(scope) {
   saveButton.disabled = true;
   setStatus('プリセットを保存中…');
   try {
-    const preset = {
-      id: createPresetId(),
-      name,
-      prompt: ui.prompt(),
-      scope,
-    };
+    const preset = scope === 'video'
+      ? {
+        id: createPresetId(),
+        name,
+        scope,
+        prompt: assembleVideoPrompt(state.videoParts),
+        ...cloneVideoParts(state.videoParts),
+      }
+      : {
+        id: createPresetId(),
+        name,
+        prompt: ui.prompt(),
+        scope,
+      };
     state.promptSettings.presets.push(preset);
     await persistPromptSettings();
     ui.markSaved();
@@ -2832,13 +2975,19 @@ async function updatePromptPreset(scope) {
   const preset = state.promptSettings.presets.find((item) => item.id === settings.presetId && item.scope === scope);
   if (!preset) return;
   const previousPrompt = preset.prompt;
-  preset.prompt = ui.prompt();
+  const previousParts = cloneVideoParts(preset);
+  if (scope === 'video') {
+    Object.assign(preset, cloneVideoParts(state.videoParts), { prompt: assembleVideoPrompt(state.videoParts) });
+  } else {
+    preset.prompt = ui.prompt();
+  }
   try {
     await persistPromptSettings();
     ui.markSaved();
     setStatus(`プリセット「${preset.name}」を更新しました`);
   } catch (error) {
     preset.prompt = previousPrompt;
+    if (scope === 'video') Object.assign(preset, previousParts);
     setStatus(`プリセット更新失敗: ${error.message}`);
   }
 }
@@ -2856,8 +3005,8 @@ async function deletePromptPreset(scope) {
   if (!await confirmPromptSaveBeforeLeaving()) return;
 
   const previousSettings = JSON.stringify(state.promptSettings);
-  const previousVideoPrompt = state.videoPrompt;
-  const previousVideoBaseline = state.videoPromptBaseline;
+  const previousVideoParts = cloneVideoParts(state.videoParts);
+  const previousVideoBaseline = cloneVideoParts(state.videoPartsBaseline);
   state.promptSettings.presets = state.promptSettings.presets.filter((item) => item.id !== preset.id);
   for (const dressSettings of Object.values(state.promptSettings.clothes)) {
     if (dressSettings.presetId === preset.id) {
@@ -2874,8 +3023,8 @@ async function deletePromptPreset(scope) {
   if (state.promptSettings.video?.source === 'preset' && state.promptSettings.video?.presetId === preset.id) {
     state.promptSettings.video.source = 'default';
     delete state.promptSettings.video.presetId;
-    state.videoPrompt = state.defaultVideoPrompt;
-    state.videoPromptBaseline = state.videoPrompt;
+    state.videoParts = cloneVideoParts(state.defaultVideoParts);
+    state.videoPartsBaseline = cloneVideoParts(state.videoParts);
   }
   try {
     await persistPromptSettings();
@@ -2883,8 +3032,8 @@ async function deletePromptPreset(scope) {
     renderCharacterView();
   } catch (error) {
     state.promptSettings = JSON.parse(previousSettings);
-    state.videoPrompt = previousVideoPrompt;
-    state.videoPromptBaseline = previousVideoBaseline;
+    state.videoParts = previousVideoParts;
+    state.videoPartsBaseline = previousVideoBaseline;
     setStatus(`プリセット削除失敗: ${error.message}`);
   }
 }
@@ -3456,6 +3605,9 @@ function needsPromptSettings(hash = location.hash) {
 function applyServerConfig(config) {
   state.defaultPrompt = config.prompt;
   state.defaultVideoPrompt = config.videoPrompt || '';
+  state.defaultVideoParts = config.videoPromptParts
+    ? cloneVideoParts(config.videoPromptParts)
+    : splitVideoPrompt(config.videoPrompt || '');
   if (!Number.isFinite(Number(state.videoSeconds)) || state.videoSeconds <= 0) {
     state.videoSeconds = Number(config.videoSeconds) || 5;
   } else if (config.videoSeconds && state.videoSeconds === 5) {
@@ -3467,8 +3619,8 @@ function applyServerConfig(config) {
   state.dressPromptBaseline = state.defaultPrompt;
   state.prompt = state.defaultPrompt;
   state.promptBaseline = state.defaultPrompt;
-  state.videoPrompt = state.defaultVideoPrompt;
-  state.videoPromptBaseline = state.defaultVideoPrompt;
+  state.videoParts = cloneVideoParts(state.defaultVideoParts);
+  state.videoPartsBaseline = cloneVideoParts(state.defaultVideoParts);
   state.seed = config.seed ?? 0;
 }
 
@@ -3545,6 +3697,7 @@ function route() {
     state.videoList = {};
     state.videoSummary = {};
     state.videoJobs = [];
+    state.selectedVideo = {};
   }
   state.routeHash = location.hash;
   state.page = pageMatch ? pageMatch[1] : 'home';

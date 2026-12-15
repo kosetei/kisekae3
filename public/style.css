@@ -684,6 +684,17 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   overflow-wrap: anywhere;
 }
 .primary-badge { color: var(--success); font-weight: 700; }
+.generated-video-viewer { display: grid; gap: 6px; margin-top: 8px; }
+.generated-video-viewer video {
+  width: 100%;
+  max-height: 240px;
+  background: #000;
+  border-radius: 4px;
+}
+.generated-video-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.generated-video-list button,
+.generated-video-list a { font-size: 12px; }
+.generated-video-list button.active { outline: 2px solid var(--link); }
 .generated-image-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .generated-image-actions button { padding: 6px 8px; font-size: 12px; }
 .generated-image-actions .danger-button {
