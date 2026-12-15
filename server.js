@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import './lib/load-env.js'; // .env を読む (他の lib が env を読む前に実行する)
 import { estimateSleep, noteGenerationFinished } from './lib/sleep-estimate.js';
-import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, collectImage, isMockGenerator, sendWakeOnLan, submitImage, getDefaultPrompt, getDefaultSeed } from './lib/generator.js';
+import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, collectImage, isMockGenerator, sendWakeOnLan, submitImage, getDefaultPrompt, getDefaultSeed, submitVideoJob, collectVideoJob, getDefaultVideoPrompt, getDefaultVideoSeconds } from './lib/generator.js';
 import { createGenerationJobQueue } from './lib/generation-job-queue.js';
 import { ensureAndWait, ensureStatus, isEnsureInProgress, launcherConfig, startEnsure } from './lib/comfyui-launcher.js';
 import { extendPcSleep, readPcSleep } from './lib/pc-power.js';
@@ -40,6 +40,7 @@ const CATALOG_METADATA_FILE = path.join(STORE_DIR, 'catalog-metadata.json');
 const CLOTHES_DIR = path.join(STORE_DIR, 'clothes');
 const CHARACTERS_DIR = path.join(STORE_DIR, 'characters');
 const GENERATED_DIR = path.join(STORE_DIR, 'generated');
+const VIDEOS_DIR = path.join(STORE_DIR, 'videos');
 const PORT = Number(process.env.PORT || 3000);
 const gpuLease = createLeaseSession({
   freeGpuMemory: () => freeComfyMemoryIfIdle(),
@@ -47,6 +48,180 @@ const gpuLease = createLeaseSession({
 const generationQueue = createGenerationJobQueue({
   execute: (job, report) => executeGenerationJob(job, report),
 });
+
+// ---------------------------------------------------------------------------
+// Video (FastH3 I2V) jobs: simple in-memory queue.
+// ---------------------------------------------------------------------------
+const VIDEO_JOBS_MAX_RECENT = 30;
+const videoJobs = [];
+let videoProcessing = false;
+
+function publicVideoJob(job) {
+  return {
+    id: job.id,
+    character: job.character,
+    dress: job.dress,
+    sourceFile: job.sourceFile,
+    seconds: job.seconds ?? null,
+    status: job.status,
+    promptId: job.promptId || null,
+    createdAt: job.createdAt,
+    startedAt: job.startedAt || null,
+    finishedAt: job.finishedAt || null,
+    result: job.result || null,
+    error: job.error || null,
+  };
+}
+
+function videoSnapshot() {
+  const active = videoJobs.filter((j) => j.status === 'queued' || j.status === 'running');
+  const recent = videoJobs.filter((j) => j.status !== 'queued' && j.status !== 'running')
+    .sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0))
+    .slice(0, VIDEO_JOBS_MAX_RECENT);
+  return {
+    available: true,
+    observedAt: new Date().toISOString(),
+    counts: {
+      queued: active.filter((j) => j.status === 'queued').length,
+      running: active.filter((j) => j.status === 'running').length,
+      totalActive: active.length,
+      recent: recent.length,
+    },
+    jobs: [...active, ...recent].map(publicVideoJob),
+  };
+}
+
+function enqueueVideoJob(payload) {
+  const existing = videoJobs.find((j) => j.status !== 'failed' && j.status !== 'cancelled'
+    && j.character === payload.character && j.dress === payload.dress && j.sourceFile === payload.sourceFile
+    && Number(j.seconds ?? 5) === Number(payload.seconds ?? 5)
+    && String(j.generatorJob?.prompt ?? '') === String(payload.generatorJob?.prompt ?? ''));
+  if (existing && (existing.status === 'queued' || existing.status === 'running')) {
+    return { job: publicVideoJob(existing), duplicate: true };
+  }
+  const job = {
+    id: randomUUID(),
+    ...payload,
+    status: 'queued',
+    promptId: null,
+    createdAt: Date.now(),
+    startedAt: null,
+    finishedAt: null,
+    result: null,
+    error: null,
+  };
+  videoJobs.push(job);
+  void pumpVideoJobs();
+  return { job: publicVideoJob(job), duplicate: false };
+}
+
+async function pumpVideoJobs() {
+  if (videoProcessing) return;
+  videoProcessing = true;
+  try {
+    while (true) {
+      const job = videoJobs.find((j) => j.status === 'queued');
+      if (!job) break;
+      job.status = 'running';
+      job.startedAt = job.startedAt || Date.now();
+      job.attempts = (job.attempts || 0) + 1;
+      try {
+        const result = await executeVideoJob(job);
+        job.status = 'completed';
+        job.finishedAt = Date.now();
+        job.result = result;
+      } catch (error) {
+        const code = error?.code || 'video_failed';
+        if ((code === 'gpu_busy' || code === 'comfy_unavailable') && (job.attempts || 0) < 60) {
+          // GPU が空くまで少し待って再試行（画像生成と同じく待つ）
+          job.status = 'queued';
+          job.error = { message: String(error?.message || error).slice(0, 300), code };
+          await new Promise((r) => setTimeout(r, 15000));
+          continue;
+        }
+        job.status = 'failed';
+        job.finishedAt = Date.now();
+        job.error = { message: String(error?.message || error).slice(0, 300), code };
+      }
+    }
+  } finally {
+    videoProcessing = false;
+    if (videoJobs.some((j) => j.status === 'queued')) void pumpVideoJobs();
+  }
+}
+
+async function executeVideoJob(job) {
+  if (!isMockGenerator()) {
+    const launcher = launcherConfig();
+    const ready = await checkComfyuiHttp(comfyuiTarget().base);
+    if (!ready) {
+      if (launcher.enabled && (launcher.autoStart || isEnsureInProgress())) {
+        const ensured = await ensureAndWait();
+        if (ensured.phase !== 'ready' && ensured.phase !== 'already_running') {
+          throw unavailableError(`ComfyUI を起動できませんでした: ${ensured.message}`);
+        }
+      } else if (isEnsureInProgress()) {
+        throw unavailableError('ComfyUI 起動中です。起動が終わってから再開してください');
+      } else {
+        throw unavailableError('ComfyUI が応答していません');
+      }
+    }
+  }
+  const run = async () => {
+    const submitted = await submitVideoJob(job.generatorJob);
+    job.promptId = submitted.promptId || null;
+    return collectVideoJob(job.generatorJob, submitted);
+  };
+  const result = isMockGenerator() ? await run() : await gpuLease.withLease(run);
+  noteGenerationFinished();
+  return finalizeVideoJob(job, result);
+}
+
+function finalizeVideoJob(job, result) {
+  const outDir = job.outDir;
+  const filePath = path.join(outDir, result.file);
+  const createdAt = fs.existsSync(filePath) ? fs.statSync(filePath).mtime.toISOString() : new Date().toISOString();
+  const metaPath = path.join(outDir, '_videos.json');
+  let meta = {};
+  try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch { meta = {}; }
+  const key = job.sourceFile;
+  meta[key] ??= [];
+  meta[key].unshift({
+    file: result.file,
+    createdAt,
+    sourceFile: job.sourceFile,
+    promptId: result.promptId || job.promptId || null,
+    mock: Boolean(result.mock),
+  });
+  // keep latest 10 per source
+  meta[key] = meta[key].slice(0, 10);
+  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+  return {
+    status: 'generated',
+    mock: Boolean(result.mock),
+    promptId: result.promptId || job.promptId || null,
+    file: result.file,
+    url: storeUrl(['videos', job.character, result.file], filePath),
+    createdAt,
+  };
+}
+
+function readVideoMeta(character) {
+  const metaPath = path.join(VIDEOS_DIR, character, '_videos.json');
+  try { return JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch { return {}; }
+}
+
+function listVideosFor(character, sourceFile) {
+  const meta = readVideoMeta(character);
+  const items = (meta[sourceFile] || []).filter((v) => {
+    const p = path.join(VIDEOS_DIR, character, v.file);
+    return fs.existsSync(p);
+  });
+  return items.map((v) => ({
+    ...v,
+    url: storeUrl(['videos', character, v.file], path.join(VIDEOS_DIR, character, v.file)),
+  }));
+}
 const thumbnails = createThumbnailer({
   storeDir: STORE_DIR,
   ...thumbnailConfig(),
@@ -78,6 +253,8 @@ const MIME = {
   '.gif': 'image/gif',
   '.heic': 'image/heic',
   '.heif': 'image/heif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
 };
 
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
@@ -543,7 +720,8 @@ function validatePromptSettings(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || !Array.isArray(value.presets)
     || !value.clothes || typeof value.clothes !== 'object' || Array.isArray(value.clothes)
-    || (value.characters !== undefined && (typeof value.characters !== 'object' || Array.isArray(value.characters)))) {
+    || (value.characters !== undefined && (typeof value.characters !== 'object' || Array.isArray(value.characters)))
+    || (value.video !== undefined && (typeof value.video !== 'object' || Array.isArray(value.video)))) {
     throw invalidPromptSettings('Invalid prompt settings');
   }
 
@@ -552,8 +730,9 @@ function validatePromptSettings(value) {
     if (!preset || typeof preset !== 'object' || typeof preset.id !== 'string' || !SAFE_ID.test(preset.id)
       || presetIds.has(preset.id) || typeof preset.name !== 'string'
       || !preset.name.trim() || preset.name.length > 100
-      || typeof preset.prompt !== 'string' || preset.prompt.length > 10000
-      || (preset.scope !== undefined && !['character', 'dress'].includes(preset.scope))) {
+      || typeof preset.prompt !== 'string'
+      || preset.prompt.length > (preset.scope === 'video' ? 20000 : 10000)
+      || (preset.scope !== undefined && !['character', 'dress', 'video'].includes(preset.scope))) {
       throw invalidPromptSettings('Invalid prompt preset');
     }
     presetIds.add(preset.id);
@@ -596,11 +775,33 @@ function validatePromptSettings(value) {
 
   const clothes = normalizePromptEntry(value.clothes, 'clothes', 'dress');
   const characters = normalizePromptEntry(value.characters, 'characters', 'character');
-  return { presets, clothes, characters };
+
+  const videoInput = value.video && typeof value.video === 'object' ? value.video : {};
+  let videoSource = ['shared', 'default', 'saved', 'last', 'preset'].includes(videoInput.source ?? 'default')
+    ? (videoInput.source ?? 'default')
+    : 'default';
+  if (videoSource === 'preset' && !presetIds.has(videoInput.presetId)) videoSource = 'default';
+  if (videoSource === 'preset' && presets.find((preset) => preset.id === videoInput.presetId)?.scope !== 'video') {
+    videoSource = 'default';
+  }
+  if (videoInput.lastPrompt !== undefined && (typeof videoInput.lastPrompt !== 'string' || videoInput.lastPrompt.length > 20000)) {
+    throw invalidPromptSettings('Invalid last prompt for video');
+  }
+  if (videoInput.savedPrompt !== undefined && (typeof videoInput.savedPrompt !== 'string' || videoInput.savedPrompt.length > 20000)) {
+    throw invalidPromptSettings('Invalid saved prompt for video');
+  }
+  const video = {
+    source: videoSource,
+    ...(videoSource === 'preset' ? { presetId: videoInput.presetId } : {}),
+    ...(videoInput.lastPrompt !== undefined ? { lastPrompt: videoInput.lastPrompt } : {}),
+    ...(videoInput.savedPrompt !== undefined ? { savedPrompt: videoInput.savedPrompt } : {}),
+  };
+
+  return { presets, clothes, characters, video };
 }
 
 function readPromptSettings() {
-  if (!fs.existsSync(PROMPT_SETTINGS_FILE)) return { presets: [], clothes: {}, characters: {} };
+  if (!fs.existsSync(PROMPT_SETTINGS_FILE)) return { presets: [], clothes: {}, characters: {}, video: { source: 'default' } };
   try {
     return validatePromptSettings(JSON.parse(fs.readFileSync(PROMPT_SETTINGS_FILE, 'utf8')));
   } catch (error) {
@@ -735,6 +936,61 @@ function handleGetGeneratedSettings(res, query) {
     seed: null,
     disableLora: null,
   });
+}
+
+async function handleAnimate(res, body) {
+  const request = validateGeneratedImageRequest(body);
+  if (request.error) return json(res, 400, { error: request.error });
+  const image = findGeneratedImage(request.character, request.dress, request.file);
+  if (!image) return json(res, 404, { error: 'generated image not found' });
+  const imagePath = path.join(STORE_DIR, 'generated', request.character, image.file);
+
+  const prompt = typeof body?.prompt === 'string' && body.prompt.trim()
+    ? body.prompt
+    : getDefaultVideoPrompt();
+  if (prompt.length > 20000) return json(res, 400, { error: 'prompt too long' });
+
+  const defaultSeconds = getDefaultVideoSeconds();
+  const rawSeconds = body?.seconds;
+  const seconds = rawSeconds === undefined || rawSeconds === null || rawSeconds === ''
+    ? defaultSeconds
+    : Number(rawSeconds);
+  if (!Number.isFinite(seconds) || seconds < 1 || seconds > 15) {
+    return json(res, 400, { error: 'seconds must be between 1 and 15' });
+  }
+
+  const outDir = path.join(VIDEOS_DIR, request.character);
+  fs.mkdirSync(outDir, { recursive: true });
+  const imageStem = path.basename(request.file, path.extname(request.file));
+  const generatorJob = {
+    imageFile: imagePath,
+    outDir,
+    characterId: request.character,
+    dressId: request.dress,
+    imageStem,
+    prompt,
+    seconds,
+  };
+
+  const { job, duplicate } = enqueueVideoJob({
+    character: request.character,
+    dress: request.dress,
+    sourceFile: request.file,
+    seconds,
+    outDir,
+    generatorJob,
+  });
+  if (!duplicate) {
+    try {
+      const promptSettings = readPromptSettings();
+      promptSettings.video ??= { source: 'default' };
+      promptSettings.video.lastPrompt = prompt;
+      writePromptSettings(promptSettings);
+    } catch (error) {
+      console.warn(`動画プロンプトの履歴保存に失敗しました: ${error.message}`);
+    }
+  }
+  return json(res, duplicate ? 200 : 202, { status: duplicate ? 'duplicate' : 'queued', job });
 }
 
 // ---------------------------------------------------------------------------
@@ -1502,7 +1758,12 @@ const server = http.createServer(async (req, res) => {
       return handleDeleteCatalogGroup(res, await readBody(req));
     }
     if (pathname === '/api/config' && req.method === 'GET') {
-      return json(res, 200, { prompt: getDefaultPrompt(), seed: getDefaultSeed() });
+      return json(res, 200, {
+        prompt: getDefaultPrompt(),
+        seed: getDefaultSeed(),
+        videoPrompt: getDefaultVideoPrompt(),
+        videoSeconds: getDefaultVideoSeconds(),
+      });
     }
     if (pathname === '/api/server-status' && req.method === 'GET') {
       const ensure = ensureStatus();
@@ -1579,6 +1840,33 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/generate' && req.method === 'POST') {
       return await handleGenerate(res, await readBody(req));
+    }
+    if (pathname === '/api/animate' && req.method === 'POST') {
+      return await handleAnimate(res, await readBody(req));
+    }
+    if (pathname === '/api/animate-jobs' && req.method === 'GET') {
+      return json(res, 200, videoSnapshot());
+    }
+    if (pathname === '/api/videos' && req.method === 'GET') {
+      const character = url.searchParams.get('character') || '';
+      const file = url.searchParams.get('file') || '';
+      if (!SAFE_ID.test(character)) return json(res, 400, { error: 'invalid character' });
+      // file can be a generated filename (not just SAFE_ID because of dots/timestamps)
+      if (!file || file.includes('/') || file.includes('\\') || file.includes('..')) {
+        return json(res, 400, { error: 'invalid file' });
+      }
+      return json(res, 200, { character, file, videos: listVideosFor(character, file) });
+    }
+    if (pathname === '/api/videos-summary' && req.method === 'GET') {
+      const character = url.searchParams.get('character') || '';
+      if (!SAFE_ID.test(character)) return json(res, 400, { error: 'invalid character' });
+      const meta = readVideoMeta(character);
+      const byFile = {};
+      for (const [file, items] of Object.entries(meta)) {
+        const count = (items || []).filter((v) => fs.existsSync(path.join(VIDEOS_DIR, character, v.file))).length;
+        if (count) byFile[file] = count;
+      }
+      return json(res, 200, { character, byFile });
     }
     if (pathname === '/api/generated-selection' && req.method === 'PUT') {
       return handleGeneratedSelection(res, await readBody(req));

@@ -68,6 +68,11 @@ const state = {
   selectedGenerated: {},  // selected generated image URL per dress
   imageManagerOpen: false,
   imageActionBusy: false,
+  videoBusy: false,
+  videoSeconds: 5,
+  videoJobs: [], // /api/animate-jobs snapshot
+  videoSummary: {}, // sourceFile -> video count for current character
+  videoList: {}, // key: sourceFile -> videos[]
   generationSettings: null,
   stageImageRequest: 0,
   stageCharacter: null,
@@ -84,7 +89,10 @@ const state = {
   dressPrompt: '',
   dressPromptBaseline: '',
   defaultPrompt: '',
-  promptSettings: { presets: [], clothes: {}, characters: {} },
+  videoPrompt: '',
+  videoPromptBaseline: '',
+  defaultVideoPrompt: '',
+  promptSettings: { presets: [], clothes: {}, characters: {}, video: { source: 'default' } },
   seed: 0,
   disableLora: false,
   status: '',
@@ -435,7 +443,8 @@ function promptForSettings(settings, fallbackPrompt) {
 
 function isPromptDirty() {
   return state.characterPrompt !== state.characterPromptBaseline
-    || state.dressPrompt !== state.dressPromptBaseline;
+    || state.dressPrompt !== state.dressPromptBaseline
+    || state.videoPrompt !== state.videoPromptBaseline;
 }
 
 async function persistPromptSettings() {
@@ -492,14 +501,87 @@ async function savePromptForCurrentDress() {
   }
 }
 
+async function savePromptForVideo() {
+  const previous = state.promptSettings.video;
+  const previousBaseline = state.videoPromptBaseline;
+  state.promptSettings.video = {
+    ...(state.promptSettings.video || { source: 'default' }),
+    source: 'saved',
+    savedPrompt: state.videoPrompt,
+  };
+  try {
+    await persistPromptSettings();
+    state.videoPromptBaseline = state.videoPrompt;
+    setStatus('動画用プロンプトを保存しました');
+    return true;
+  } catch (error) {
+    state.promptSettings.video = previous;
+    state.videoPromptBaseline = previousBaseline;
+    setStatus(`プロンプト保存失敗: ${error.message}`);
+    return false;
+  }
+}
+
+function applyVideoPromptFromSettings() {
+  const settings = state.promptSettings.video || { source: 'default' };
+  if (settings.source === 'preset') {
+    const preset = state.promptSettings.presets.find((item) => item.id === settings.presetId && item.scope === 'video');
+    state.videoPrompt = preset?.prompt ?? state.defaultVideoPrompt;
+  } else if (settings.source === 'saved' && settings.savedPrompt !== undefined) {
+    state.videoPrompt = settings.savedPrompt;
+  } else if (settings.source === 'last' && settings.lastPrompt !== undefined) {
+    state.videoPrompt = settings.lastPrompt;
+  } else {
+    state.videoPrompt = state.defaultVideoPrompt;
+  }
+  state.videoPromptBaseline = state.videoPrompt;
+}
+
+async function changeVideoPromptSource(event) {
+  const value = event.target.value;
+  const previousSettings = JSON.stringify(state.promptSettings);
+  const previousPrompt = state.videoPrompt;
+  const previousBaseline = state.videoPromptBaseline;
+  const settings = { ...(state.promptSettings.video || { source: 'default' }) };
+  if (value.startsWith('preset:')) {
+    settings.source = 'preset';
+    settings.presetId = value.slice('preset:'.length);
+    const preset = state.promptSettings.presets.find((item) => item.id === settings.presetId && item.scope === 'video');
+    if (!preset) {
+      setStatus('選択したプリセットが見つかりません');
+      return;
+    }
+    state.videoPrompt = preset.prompt;
+  } else {
+    settings.source = value;
+    delete settings.presetId;
+    if (value === 'saved' && settings.savedPrompt !== undefined) state.videoPrompt = settings.savedPrompt;
+    else if (value === 'last' && settings.lastPrompt !== undefined) state.videoPrompt = settings.lastPrompt;
+    else state.videoPrompt = state.defaultVideoPrompt;
+  }
+  state.promptSettings.video = settings;
+  try {
+    await persistPromptSettings();
+    state.videoPromptBaseline = state.videoPrompt;
+    renderCharacterView();
+  } catch (error) {
+    state.promptSettings = JSON.parse(previousSettings);
+    state.videoPrompt = previousPrompt;
+    state.videoPromptBaseline = previousBaseline;
+    setStatus(`設定保存失敗: ${error.message}`);
+    renderCharacterView();
+  }
+}
+
 async function confirmPromptSaveBeforeLeaving() {
   if (!isPromptDirty()) return true;
-  if (!window.confirm('未保存のプロンプトがあります。現在のキャラ用または服用の保存済みプロンプトとして保存しますか？\n「いいえ」を選ぶと保存せずに続行します。')) {
+  if (!window.confirm('未保存のプロンプトがあります。現在のキャラ用、服用、または動画用の保存済みプロンプトとして保存しますか？\n「いいえ」を選ぶと保存せずに続行します。')) {
     return true;
   }
   try {
     if (state.characterPrompt !== state.characterPromptBaseline && !await savePromptForCurrentCharacter()) return false;
     if (state.dressPrompt !== state.dressPromptBaseline && !await savePromptForCurrentDress()) return false;
+    if (state.videoPrompt !== state.videoPromptBaseline && !await savePromptForVideo()) return false;
     return true;
   } catch (error) {
     setStatus(`プロンプト保存失敗: ${error.message}`);
@@ -1525,6 +1607,13 @@ function renderCharacterView() {
     ? `<div class="dress-grid">${visibleDresses.map((d) => {
         const done = generatedVersions(char, d.id).length > 0;
         const groupTag = state.dressFolderAll ? `<span class="dress-group-tag">${esc(d.group || '未分類')}</span>` : '';
+        const hasVideo = done && dressHasVideo(char, d.id);
+        const vJob = done ? dressVideoJobStatus(char, d.id) : null;
+        const videoBadge = vJob === 'running'
+          ? '<span class="badge" style="background:#7a4b00;color:#fff;">動画生成中</span>'
+          : vJob === 'queued'
+            ? '<span class="badge" style="background:#555;color:#fff;">動画待ち</span>'
+            : hasVideo ? '<span class="badge" style="background:#1f6a3a;color:#fff;">動画あり</span>' : '';
         return `
         <button class="card small dress ${d.id === sel ? 'selected' : ''}" data-dress="${esc(d.id)}" aria-label="${esc(d.name)}">
           ${queueBadgeHtml(queueStatusOf(char.id, d.id))}
@@ -1532,6 +1621,7 @@ function renderCharacterView() {
           <div class="meta">
             ${groupTag}
             <span class="badge ${done ? 'done' : 'todo'}">${done ? '生成済み' : '未生成'}</span>
+            ${videoBadge}
             <span class="generated-count">${esc(clothesGeneratedCountLabel(d))}</span>
           </div>
         </button>`;
@@ -1590,6 +1680,16 @@ function renderCharacterView() {
         <div class="dress-folder-picker">${renderFolderPicker(dressFolders, state.dressFolder, 'dress', 'dress', { all: true, allActive: state.dressFolderAll })}</div>
         ${sel ? `<p class="stage-caption">
           選択中の服: ${selUrl ? `生成済み (${versions.length}件)` : `未生成${generation.canPress ? '' : `（${esc(comfyuiStatusLabel())}のため生成できません）`}`}
+          ${(() => {
+            if (!selUrl) return '';
+            const vJob = dressVideoJobStatus(char, sel);
+            const hasVideo = dressHasVideo(char, sel);
+            const parts = [];
+            if (vJob === 'running') parts.push('動画生成中');
+            else if (vJob === 'queued') parts.push('動画生成待ち');
+            if (hasVideo) parts.push('動画あり（「生成画像を整理」で確認）');
+            return parts.length ? ` / ${parts.join(' / ')}` : ' / 動画なし';
+          })()}
         </p>
         ${selectedOutfit?.variants.length > 1 ? `<fieldset class="dress-variant-picker">
           <legend>生成に使う画像</legend>
@@ -1608,6 +1708,11 @@ function renderCharacterView() {
       <details class="image-manager" ${state.imageManagerOpen ? 'open' : ''}>
         <summary>生成画像を整理 (${generatedTotal})</summary>
         <div class="image-manager-content">
+          <div class="hint" style="margin-bottom:8px;">
+            <label for="video-seconds-manager">動画の長さ（秒）</label>
+            <input id="video-seconds-manager" type="number" min="1" max="15" step="1" value="${esc(state.videoSeconds)}" style="width:5em;" />
+            <span>（1〜15秒、既定 5秒）</span>
+          </div>
           ${generatedTotal ? `<div class="generated-image-grid">
             ${versions.map((version, index) => `
               <article class="generated-image-card ${version.primary ? 'primary' : ''}">
@@ -1621,8 +1726,22 @@ function renderCharacterView() {
                     サムネ
                   </button>
                   <button type="button" data-generation-settings="${esc(version.file)}">設定を見る</button>
+                  <button type="button" data-animate-image="${esc(version.file)}" ${state.imageActionBusy ? 'disabled' : ''}>動画を作る</button>
                   <button type="button" class="danger-button" data-delete-image="${esc(version.file)}" ${state.imageActionBusy ? 'disabled' : ''}>削除</button>
                 </div>
+                ${(() => {
+                  const vids = state.videoList[version.file] || [];
+                  const count = vids.length || (state.videoSummary[version.file] || 0);
+                  const job = videoJobForFile(char.id, version.file);
+                  const parts = [];
+                  if (job?.status === 'running') parts.push(`<span class="badge" style="background:#7a4b00;color:#fff;">動画生成中${job.seconds ? ` ${esc(job.seconds)}秒` : ''}</span>`);
+                  else if (job?.status === 'queued') parts.push(`<span class="badge" style="background:#555;color:#fff;">動画待ち${job.seconds ? ` ${esc(job.seconds)}秒` : ''}</span>`);
+                  else if (job?.status === 'failed') parts.push('<span class="badge" style="background:#8a2a2a;color:#fff;">動画失敗</span>');
+                  if (count > 0) parts.push(`<span class="badge" style="background:#1f6a3a;color:#fff;">動画あり ${count}件</span>`);
+                  const link = vids.length ? `<a class="button-link" href="${esc(vids[0].url)}" target="_blank" rel="noopener">動画を見る</a>` : (count > 0 ? '<span class="hint">（開くときは再読込後に表示）</span>' : '');
+                  if (!parts.length && !link) return '';
+                  return `<div class="generated-image-actions">${parts.join(' ')} ${link}</div>`;
+                })()}
               </article>`).join('')}
           </div>` : '<p class="empty">この服の生成画像はまだありません。</p>'}
           <p id="image-manager-status" class="image-manager-status" role="status">${esc(state.status)}</p>
@@ -1662,9 +1781,33 @@ function renderCharacterView() {
           <button id="generate-all" ${missing.length && generation.canPress ? '' : 'disabled'} ${generation.reason ? 'aria-describedby="generation-unavailable"' : ''}>未生成を一括生成 (${missing.length})</button>
           ${sel && !versions.length ? `<button id="generate-selected" ${generation.canPress ? '' : 'disabled'} ${generation.reason ? 'aria-describedby="generation-unavailable"' : ''}>この服を生成</button>` : ''}
           <button id="regenerate-selected" ${sel && versions.length && generation.canPress ? '' : 'disabled'} ${generation.reason ? 'aria-describedby="generation-unavailable"' : ''}>選択中を再生成</button>
+          <label class="hint" for="video-seconds" style="margin-left:8px;">動画秒数</label>
+          <input id="video-seconds" type="number" min="1" max="15" step="1" value="${esc(state.videoSeconds)}" style="width:5em;" />
+          <button id="animate-selected" ${sel && versions.length ? '' : 'disabled'}>選択中の画像を動画にする</button>
           <span id="status" role="status">${esc(state.status)}</span>
           ${queueControlsHtml()}
         </div>
+        <section class="prompt-settings">
+          <label for="video-prompt">動画のプロンプト</label>
+          <textarea id="video-prompt" rows="8" maxlength="20000">${esc(state.videoPrompt)}</textarea>
+          <label for="video-prompt-source">動画で使うプロンプト</label>
+          <select id="video-prompt-source">
+            <option value="default" ${(state.promptSettings.video?.source ?? 'default') === 'default' ? 'selected' : ''}>ワークフロー既定</option>
+            ${state.promptSettings.video?.savedPrompt !== undefined ? `<option value="saved" ${state.promptSettings.video?.source === 'saved' ? 'selected' : ''}>保存した動画プロンプト</option>` : ''}
+            ${state.promptSettings.video?.lastPrompt !== undefined ? `<option value="last" ${state.promptSettings.video?.source === 'last' ? 'selected' : ''}>最後に使った動画プロンプト</option>` : ''}
+            ${state.promptSettings.presets.filter((preset) => preset.scope === 'video').map((preset) => `
+              <option value="preset:${esc(preset.id)}" ${state.promptSettings.video?.source === 'preset' && state.promptSettings.video?.presetId === preset.id ? 'selected' : ''}>プリセット: ${esc(preset.name)}</option>`).join('')}
+          </select>
+          <div class="prompt-preset-actions">
+            <button id="save-video-prompt" type="button">この動画プロンプトを保存</button>
+            <label for="video-preset-name">動画プリセット名</label>
+            <input id="video-preset-name" type="text" maxlength="100" placeholder="例: ゆっくり振り向く" />
+            <button id="save-video-preset" type="button">動画入力をプリセットに保存</button>
+            <button id="update-video-preset" type="button" ${state.promptSettings.presets.some((preset) => preset.scope === 'video' && preset.id === state.promptSettings.video?.presetId && state.promptSettings.video?.source === 'preset') ? '' : 'disabled'}>選択中を更新</button>
+            <button id="delete-video-preset" type="button" ${state.promptSettings.presets.some((preset) => preset.scope === 'video' && preset.id === state.promptSettings.video?.presetId && state.promptSettings.video?.source === 'preset') ? '' : 'disabled'}>選択中を削除</button>
+          </div>
+          <p class="hint">空欄のまま動画を作ると、ワークフロー既定のプロンプトを使います。プリセットは画像生成と同じように保存して選べます。</p>
+        </section>
         ${generation.reason ? `<p id="generation-unavailable" class="hint generation-unavailable">${esc(generation.reason)}</p>` : ''}
         <section class="seed-settings">
           <label for="seed">シード</label>
@@ -1798,7 +1941,9 @@ function renderCharacterView() {
   if (imageManager) {
     imageManager.addEventListener('toggle', () => {
       state.imageManagerOpen = imageManager.open;
+      if (imageManager.open) { void loadVideoStatusForCharacter().then(() => loadVideoListsForCurrentSelection()); }
     });
+    if (state.imageManagerOpen) { void loadVideoStatusForCharacter().then(() => loadVideoListsForCurrentSelection()); }
   }
   app.querySelectorAll('[data-primary-image]').forEach((button) => {
     button.addEventListener('click', () => setPrimaryImage(button.dataset.primaryImage));
@@ -1810,6 +1955,9 @@ function renderCharacterView() {
   if (generationSettingsDialog) {
     document.getElementById('apply-generation-settings').addEventListener('click', applyGenerationSettings);
   }
+  app.querySelectorAll('[data-animate-image]').forEach((button) => {
+    button.addEventListener('click', () => animateGeneratedImage(button.dataset.animateImage));
+  });
   app.querySelectorAll('[data-delete-image]').forEach((button) => {
     button.addEventListener('click', () => deleteGeneratedImage(button.dataset.deleteImage));
   });
@@ -1846,6 +1994,9 @@ function renderCharacterView() {
     state.dressPrompt = event.target.value;
     syncCombinedPrompt();
   });
+  document.getElementById('video-prompt')?.addEventListener('input', (event) => {
+    state.videoPrompt = event.target.value;
+  });
   document.getElementById('character-prompt-source')?.addEventListener('change', changeCharacterPromptSource);
   document.getElementById('prompt-source').addEventListener('change', changePromptSource);
   document.getElementById('save-character-prompt').addEventListener('click', savePromptForCurrentCharacter);
@@ -1856,6 +2007,13 @@ function renderCharacterView() {
   document.getElementById('update-preset').addEventListener('click', () => updatePromptPreset('dress'));
   document.getElementById('delete-character-preset').addEventListener('click', () => deletePromptPreset('character'));
   document.getElementById('delete-preset').addEventListener('click', () => deletePromptPreset('dress'));
+  document.getElementById('video-prompt-source')?.addEventListener('change', changeVideoPromptSource);
+  document.getElementById('save-video-prompt')?.addEventListener('click', async () => {
+    if (await savePromptForVideo()) renderCharacterView();
+  });
+  document.getElementById('save-video-preset')?.addEventListener('click', () => savePromptPreset('video'));
+  document.getElementById('update-video-preset')?.addEventListener('click', () => updatePromptPreset('video'));
+  document.getElementById('delete-video-preset')?.addEventListener('click', () => deletePromptPreset('video'));
   document.getElementById('seed').addEventListener('input', (event) => {
     state.seed = event.target.value;
   });
@@ -1890,6 +2048,26 @@ function renderCharacterView() {
     // 生成中でも押せる（生成待ちに追加する）
     generateSelectedBtn.disabled = !generation.canPress;
     generateSelectedBtn.addEventListener('click', () => requestGeneration(char, sel, { variantId: selectedVariantId }));
+  }
+  const bindVideoSeconds = (id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('change', (event) => {
+      const v = Number(event.target.value);
+      state.videoSeconds = Number.isFinite(v) ? Math.min(15, Math.max(1, Math.round(v))) : 5;
+      event.target.value = String(state.videoSeconds);
+      const otherId = id === 'video-seconds' ? 'video-seconds-manager' : 'video-seconds';
+      const other = document.getElementById(otherId);
+      if (other) other.value = String(state.videoSeconds);
+    });
+  };
+  bindVideoSeconds('video-seconds');
+  bindVideoSeconds('video-seconds-manager');
+
+  const animateSelectedBtn = document.getElementById('animate-selected');
+  if (animateSelectedBtn && !animateSelectedBtn.disabled) {
+    const selectedFile = selected?.file;
+    if (selectedFile) animateSelectedBtn.addEventListener('click', () => animateGeneratedImage(selectedFile));
   }
   document.getElementById('queue-resume')?.addEventListener('click', () => resumeGenerationQueue());
   document.getElementById('queue-clear')?.addEventListener('click', () => clearGenerationQueue());
@@ -2309,6 +2487,166 @@ function applyGenerationSettings() {
   renderCharacterView();
 }
 
+async function animateGeneratedImage(file) {
+  const character = state.currentCharacter;
+  const dress = state.selectedDress;
+  if (!character || !dress || !file) return;
+  const seconds = Number.isFinite(Number(state.videoSeconds)) ? Math.min(15, Math.max(1, Math.round(Number(state.videoSeconds)))) : 5;
+  const prompt = state.videoPrompt.trim();
+  setStatus(`動画生成を要求中…（${seconds}秒）`);
+  renderCharacterView();
+  try {
+    const res = await fetch('/api/animate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ character, dress, file, seconds, ...(prompt ? { prompt } : {}) }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    const jobId = body.job?.id;
+    if (body.status === 'duplicate') {
+      setStatus('この画像の動画生成はすでに待機中/実行中です');
+    } else {
+      state.promptSettings.video ??= { source: 'default' };
+      state.promptSettings.video.lastPrompt = prompt || state.defaultVideoPrompt;
+      setStatus('動画生成を受け付けました（サーバー側キューに追加）');
+    }
+    await refreshAnimateJobs();
+    renderCharacterView();
+    // 完了待ちはバックグラウンドで行う（複数要求をキューできるようにする）
+    void pollVideoJob(jobId, { character, dress, file }).catch((error) => {
+      setStatus(`動画生成失敗: ${error.message}`);
+      void refreshAnimateJobs().then(() => { if (state.currentCharacter === character) renderCharacterView(); });
+    });
+  } catch (error) {
+    setStatus(`動画生成失敗: ${error.message}`);
+    renderCharacterView();
+  }
+}
+
+async function pollVideoJob(jobId, { character, dress, file }) {
+  const started = Date.now();
+  while (Date.now() - started < 30 * 60 * 1000) {
+    await new Promise((r) => setTimeout(r, 3000));
+    const res = await fetch('/api/animate-jobs');
+    if (!res.ok) continue;
+    const snap = await res.json();
+    state.videoJobs = snap.jobs || [];
+    const jobs = state.videoJobs;
+    const job = jobs.find((j) => j.id === jobId) || jobs.find((j) => j.character === character && j.sourceFile === file && (j.status === 'queued' || j.status === 'running'));
+    if (job) {
+      if (job.status === 'running') setStatus('動画生成中…（ComfyUIで処理しています）');
+      else if (job.status === 'queued') setStatus('動画生成待ち…');
+      else if (job.status === 'completed') {
+        const url = job.result?.url;
+        setStatus(url ? `動画を生成しました: ${url}` : '動画を生成しました');
+        try { await refreshVideoList(character, file); } catch {}
+        try { await refreshVideoSummary(character); } catch {}
+        if (state.currentCharacter === character) renderCharacterView();
+        if (url) window.open(url, '_blank', 'noopener');
+        return;
+      } else if (job.status === 'failed') {
+        try { await refreshVideoSummary(character); } catch {}
+        if (state.currentCharacter === character) renderCharacterView();
+        throw new Error(job.error?.message || '動画生成に失敗しました');
+      }
+    } else {
+      // job が見当たらない場合でも動画一覧を確認
+      try {
+        await refreshVideoList(character, file);
+        await refreshVideoSummary(character);
+        const list = (state.videoList[file] || []);
+        if (list.length) {
+          setStatus('動画を生成しました');
+          if (state.currentCharacter === character) renderCharacterView();
+          return;
+        }
+      } catch {}
+    }
+    if (state.currentCharacter === character) {
+      const statusEl = document.getElementById('status');
+      if (statusEl) statusEl.textContent = state.status;
+      // バッジ更新のため軽く再描画（入力中のフォーカスを壊さないよう image manager開時など限定）
+      if (state.imageManagerOpen) renderCharacterView();
+    }
+  }
+  throw new Error('動画生成がタイムアウトしました（30分）');
+}
+
+async function refreshVideoList(character, file) {
+  const params = new URLSearchParams({ character, file });
+  const res = await fetch(`/api/videos?${params.toString()}`);
+  if (!res.ok) return;
+  const body = await res.json();
+  state.videoList[file] = body.videos || [];
+}
+
+async function refreshVideoSummary(character) {
+  try {
+    const params = new URLSearchParams({ character });
+    const res = await fetch(`/api/videos-summary?${params.toString()}`);
+    if (!res.ok) return;
+    const body = await res.json();
+    if (state.currentCharacter !== character) return;
+    state.videoSummary = body.byFile || {};
+  } catch {}
+}
+
+async function refreshAnimateJobs() {
+  try {
+    const res = await fetch('/api/animate-jobs');
+    if (!res.ok) return;
+    const body = await res.json();
+    state.videoJobs = body.jobs || [];
+  } catch {}
+}
+
+async function loadVideoStatusForCharacter() {
+  const char = state.currentCharacter;
+  if (!char) return;
+  await Promise.all([refreshVideoSummary(char), refreshAnimateJobs()]);
+}
+
+function videoJobForFile(character, file) {
+  const jobs = (state.videoJobs || []).filter((j) => j.character === character && j.sourceFile === file);
+  const active = jobs.find((j) => j.status === 'running') || jobs.find((j) => j.status === 'queued');
+  if (active) return active;
+  return jobs.slice().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0] || null;
+}
+
+function dressHasVideo(char, dressId) {
+  const versions = generatedVersions(char, dressId);
+  return versions.some((v) => (state.videoSummary[v.file] || 0) > 0 || (state.videoList[v.file] || []).length > 0);
+}
+
+function dressVideoJobStatus(char, dressId) {
+  const versions = generatedVersions(char, dressId);
+  let hasQueued = false;
+  for (const v of versions) {
+    const j = videoJobForFile(char.id, v.file);
+    if (j?.status === 'running') return 'running';
+    if (j?.status === 'queued') hasQueued = true;
+  }
+  return hasQueued ? 'queued' : null;
+}
+
+async function loadVideoListsForCurrentSelection() {
+  const char = findCharacter(state.currentCharacter);
+  const sel = state.selectedDress;
+  if (!char || !sel) return;
+  const versions = generatedVersions(char, sel);
+  let changed = false;
+  for (const v of versions) {
+    const knownCount = state.videoSummary[v.file] || 0;
+    const loaded = state.videoList[v.file];
+    // 未取得、または要約では動画ありなのに手元リストが空なら再取得
+    if (loaded && !(knownCount > 0 && loaded.length === 0)) continue;
+    await refreshVideoList(char.id, v.file);
+    changed = true;
+  }
+  if (changed && state.imageManagerOpen) renderCharacterView();
+}
+
 async function deleteGeneratedImage(file) {
   if (state.imageActionBusy) return;
   if (!window.confirm('この生成画像を削除します。この操作は取り消せません。よろしいですか？')) return;
@@ -2420,10 +2758,38 @@ async function changePromptSource(event) {
   }
 }
 
+function promptPresetUi(scope) {
+  if (scope === 'character') {
+    return {
+      nameInputId: 'character-preset-name',
+      saveButtonId: 'save-character-preset',
+      prompt: () => state.characterPrompt,
+      markSaved: () => { state.characterPromptBaseline = state.characterPrompt; },
+      label: 'キャラ',
+    };
+  }
+  if (scope === 'video') {
+    return {
+      nameInputId: 'video-preset-name',
+      saveButtonId: 'save-video-preset',
+      prompt: () => state.videoPrompt,
+      markSaved: () => { state.videoPromptBaseline = state.videoPrompt; },
+      label: '動画',
+    };
+  }
+  return {
+    nameInputId: 'preset-name',
+    saveButtonId: 'save-preset',
+    prompt: () => state.dressPrompt,
+    markSaved: () => { state.dressPromptBaseline = state.dressPrompt; },
+    label: '服',
+  };
+}
+
 async function savePromptPreset(scope) {
-  const isCharacter = scope === 'character';
-  const nameInput = document.getElementById(isCharacter ? 'character-preset-name' : 'preset-name');
-  const saveButton = document.getElementById(isCharacter ? 'save-character-preset' : 'save-preset');
+  const ui = promptPresetUi(scope);
+  const nameInput = document.getElementById(ui.nameInputId);
+  const saveButton = document.getElementById(ui.saveButtonId);
   const name = nameInput.value.trim();
   if (!name) {
     setStatus('プリセット名を入力してください');
@@ -2440,14 +2806,13 @@ async function savePromptPreset(scope) {
     const preset = {
       id: createPresetId(),
       name,
-      prompt: isCharacter ? state.characterPrompt : state.dressPrompt,
+      prompt: ui.prompt(),
       scope,
     };
     state.promptSettings.presets.push(preset);
     await persistPromptSettings();
-    if (isCharacter) state.characterPromptBaseline = state.characterPrompt;
-    else state.dressPromptBaseline = state.dressPrompt;
-    setStatus(`プリセット「${name}」を保存しました。${isCharacter ? 'キャラ' : '服'}用の選択欄から選べます`);
+    ui.markSaved();
+    setStatus(`プリセット「${name}」を保存しました。${ui.label}用の選択欄から選べます`);
     renderCharacterView();
   } catch (error) {
     state.promptSettings = JSON.parse(previousSettings);
@@ -2458,18 +2823,19 @@ async function savePromptPreset(scope) {
 }
 
 async function updatePromptPreset(scope) {
-  const isCharacter = scope === 'character';
-  const settings = isCharacter
+  const ui = promptPresetUi(scope);
+  const settings = scope === 'character'
     ? promptSettingsForCharacter(state.currentCharacter)
-    : promptSettingsForDress(state.selectedDress);
-  const preset = state.promptSettings.presets.find((item) => item.id === settings.presetId);
+    : scope === 'video'
+      ? (state.promptSettings.video || { source: 'default' })
+      : promptSettingsForDress(state.selectedDress);
+  const preset = state.promptSettings.presets.find((item) => item.id === settings.presetId && item.scope === scope);
   if (!preset) return;
   const previousPrompt = preset.prompt;
-  preset.prompt = isCharacter ? state.characterPrompt : state.dressPrompt;
+  preset.prompt = ui.prompt();
   try {
     await persistPromptSettings();
-    if (isCharacter) state.characterPromptBaseline = state.characterPrompt;
-    else state.dressPromptBaseline = state.dressPrompt;
+    ui.markSaved();
     setStatus(`プリセット「${preset.name}」を更新しました`);
   } catch (error) {
     preset.prompt = previousPrompt;
@@ -2478,17 +2844,22 @@ async function updatePromptPreset(scope) {
 }
 
 async function deletePromptPreset(scope) {
-  const isCharacter = scope === 'character';
-  const settings = isCharacter
+  const ui = promptPresetUi(scope);
+  const settings = scope === 'character'
     ? promptSettingsForCharacter(state.currentCharacter)
-    : promptSettingsForDress(state.selectedDress);
-  const preset = state.promptSettings.presets.find((item) => item.id === settings.presetId);
-  if (!preset || !window.confirm(`プリセット「${preset.name}」を削除しますか？使用中の${isCharacter ? 'キャラ' : '服'}は共通の入力に切り替わります。`)) return;
+    : scope === 'video'
+      ? (state.promptSettings.video || { source: 'default' })
+      : promptSettingsForDress(state.selectedDress);
+  const preset = state.promptSettings.presets.find((item) => item.id === settings.presetId && item.scope === scope);
+  const fallback = scope === 'video' ? 'ワークフロー既定' : '共通の入力';
+  if (!preset || !window.confirm(`プリセット「${preset.name}」を削除しますか？使用中の${ui.label}は${fallback}に切り替わります。`)) return;
   if (!await confirmPromptSaveBeforeLeaving()) return;
 
   const previousSettings = JSON.stringify(state.promptSettings);
+  const previousVideoPrompt = state.videoPrompt;
+  const previousVideoBaseline = state.videoPromptBaseline;
   state.promptSettings.presets = state.promptSettings.presets.filter((item) => item.id !== preset.id);
-  for (const [dressId, dressSettings] of Object.entries(state.promptSettings.clothes)) {
+  for (const dressSettings of Object.values(state.promptSettings.clothes)) {
     if (dressSettings.presetId === preset.id) {
       dressSettings.source = 'shared';
       delete dressSettings.presetId;
@@ -2500,12 +2871,20 @@ async function deletePromptPreset(scope) {
       delete characterSettings.presetId;
     }
   }
+  if (state.promptSettings.video?.source === 'preset' && state.promptSettings.video?.presetId === preset.id) {
+    state.promptSettings.video.source = 'default';
+    delete state.promptSettings.video.presetId;
+    state.videoPrompt = state.defaultVideoPrompt;
+    state.videoPromptBaseline = state.videoPrompt;
+  }
   try {
     await persistPromptSettings();
     state.promptBaseline = state.prompt;
     renderCharacterView();
   } catch (error) {
     state.promptSettings = JSON.parse(previousSettings);
+    state.videoPrompt = previousVideoPrompt;
+    state.videoPromptBaseline = previousVideoBaseline;
     setStatus(`プリセット削除失敗: ${error.message}`);
   }
 }
@@ -3076,12 +3455,20 @@ function needsPromptSettings(hash = location.hash) {
 
 function applyServerConfig(config) {
   state.defaultPrompt = config.prompt;
+  state.defaultVideoPrompt = config.videoPrompt || '';
+  if (!Number.isFinite(Number(state.videoSeconds)) || state.videoSeconds <= 0) {
+    state.videoSeconds = Number(config.videoSeconds) || 5;
+  } else if (config.videoSeconds && state.videoSeconds === 5) {
+    state.videoSeconds = Number(config.videoSeconds) || 5;
+  }
   state.characterPrompt = '';
   state.characterPromptBaseline = '';
   state.dressPrompt = state.defaultPrompt;
   state.dressPromptBaseline = state.defaultPrompt;
   state.prompt = state.defaultPrompt;
   state.promptBaseline = state.defaultPrompt;
+  state.videoPrompt = state.defaultVideoPrompt;
+  state.videoPromptBaseline = state.defaultVideoPrompt;
   state.seed = config.seed ?? 0;
 }
 
@@ -3152,7 +3539,13 @@ function route() {
   teardownCharacterList();
   const m = location.hash.match(/^#\/char\/([A-Za-z0-9_-]+)/);
   const pageMatch = location.hash.match(/^#\/(clothes|editor|upload)(?:\/(character|clothes))?(?:\/|$)/);
+  const prevChar = state.currentCharacter;
   state.currentCharacter = m ? m[1] : null;
+  if (state.currentCharacter !== prevChar) {
+    state.videoList = {};
+    state.videoSummary = {};
+    state.videoJobs = [];
+  }
   state.routeHash = location.hash;
   state.page = pageMatch ? pageMatch[1] : 'home';
   // #/editor は旧URLそのままでもキャラ編集ページとして扱う
@@ -3183,7 +3576,11 @@ function route() {
       state.dressPromptBaseline = state.dressPrompt;
     }
     syncCombinedPrompt();
+    applyVideoPromptFromSettings();
     renderCharacterView();
+    void loadVideoStatusForCharacter().then(() => {
+      if (state.currentCharacter && state.page !== 'upload') renderCharacterView();
+    });
   } else renderCurrentView();
 }
 
