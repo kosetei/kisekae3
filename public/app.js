@@ -1763,7 +1763,7 @@ function renderCharacterView() {
             const parts = [];
             if (vJob === 'running') parts.push('動画生成中');
             else if (vJob === 'queued') parts.push('動画生成待ち');
-            if (hasVideo) parts.push('動画あり（「生成画像を整理」で確認）');
+            if (hasVideo) parts.push(videoPreviewAllowed() ? '最新の動画を無音ループで表示中' : '回線が遅いため動画プレビューは停止中');
             return parts.length ? ` / ${parts.join(' / ')}` : ' / 動画なし';
           })()}
         </p>
@@ -2016,6 +2016,7 @@ function renderCharacterView() {
   } else if (state.stageTransitionSrc && !sameStageUrl(state.stageTransitionSrc, displaySrc)) {
     abortStageImageTransition();
   }
+  syncStageVideoPreview(char, sel);
 
   const advancedSettings = app.querySelector('.advanced-settings');
   advancedSettings.addEventListener('toggle', () => {
@@ -2228,6 +2229,110 @@ async function renameCatalogGroup(event) {
 // ---------------------------------------------------------------------------
 
 let stageSwitchPlan = null;
+
+let stageVideoRequest = 0;
+
+function latestDressVideo(char, dressId) {
+  const versions = generatedVersions(char, dressId);
+  let latest = null;
+  for (const version of versions) {
+    for (const video of state.videoList[version.file] || []) {
+      if (!video?.url) continue;
+      if (!latest || String(video.createdAt || '') > String(latest.createdAt || '')) latest = video;
+    }
+  }
+  return latest;
+}
+
+function clearStageVideo(stage = document.getElementById('stage')) {
+  stage?.querySelector('video.stage-video-preview')?.remove();
+  stage?.classList.remove('has-video-preview');
+}
+
+function showStageVideo(url) {
+  const stage = document.getElementById('stage');
+  if (!stage || !url) {
+    clearStageVideo(stage);
+    return;
+  }
+  let video = stage.querySelector('video.stage-video-preview');
+  if (video?.dataset.src === url) {
+    stage.classList.add('has-video-preview');
+    if (video.paused) video.play().catch(() => {});
+    return;
+  }
+  if (!video) {
+    video = document.createElement('video');
+    video.className = 'stage-video-preview';
+    video.muted = true;
+    video.defaultMuted = true;
+    video.loop = true;
+    video.autoplay = true;
+    video.playsInline = true;
+    video.controls = false;
+    video.setAttribute('muted', '');
+    video.setAttribute('playsinline', '');
+    video.setAttribute('aria-label', '最新の動画プレビュー');
+    stage.append(video);
+  }
+  video.volume = 0;
+  video.dataset.src = url;
+  video.onerror = () => {
+    if (video.dataset.src === url) clearStageVideo();
+  };
+  video.src = url;
+  stage.classList.add('has-video-preview');
+  video.play().catch(() => {});
+}
+
+function readNetworkConnection() {
+  return navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
+}
+
+// ブラウザの Network Information。取れない環境（iOS Safari など）は判定できないので再生する。
+// 動画は画像切替より重いので、省データ・2G・3G、または実測が 1.5Mbps 未満なら自動再生しない。
+function videoPreviewAllowed(connection = readNetworkConnection()) {
+  if (!connection) return true;
+  if (connection.saveData) return false;
+  const type = connection.effectiveType;
+  if (type === 'slow-2g' || type === '2g' || type === '3g') return false;
+  const downlink = Number(connection.downlink);
+  if (Number.isFinite(downlink) && downlink > 0 && downlink < 1.5) return false;
+  return true;
+}
+
+function syncStageVideoPreview(char, dressId) {
+  const request = ++stageVideoRequest;
+  if (!char || !dressId || !videoPreviewAllowed()) {
+    clearStageVideo();
+    return;
+  }
+  const versions = generatedVersions(char, dressId);
+  const pending = versions.filter((version) => {
+    const known = state.videoSummary[version.file] || 0;
+    const loaded = state.videoList[version.file];
+    return known > 0 && !loaded;
+  });
+  const apply = () => {
+    if (request !== stageVideoRequest || state.currentCharacter !== char.id || state.selectedDress !== dressId) return;
+    const latest = latestDressVideo(char, dressId);
+    if (!latest?.url) clearStageVideo();
+    else showStageVideo(latest.url);
+  };
+  if (!pending.length) {
+    apply();
+    return;
+  }
+  void Promise.all(pending.map((version) => refreshVideoList(char.id, version.file))).then(apply);
+}
+
+function onVideoPreviewConnectionChange() {
+  const char = findCharacter(state.currentCharacter);
+  if (char && state.selectedDress) syncStageVideoPreview(char, state.selectedDress);
+  else if (!videoPreviewAllowed()) clearStageVideo();
+}
+
+readNetworkConnection()?.addEventListener?.('change', onVideoPreviewConnectionChange);
 
 function abortStageImageTransition() {
   if (stageSwitchPlan) {

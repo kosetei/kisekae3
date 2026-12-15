@@ -521,6 +521,17 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   opacity: 0;
   transition: opacity 1s ease;
 }
+.stage-image video.stage-video-preview {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  z-index: 2;
+  background: transparent;
+}
+.stage-image.has-video-preview > img { visibility: hidden; }
 .stage-image img.stage-image-overlay.stage-image-visible { opacity: 1; }
 .stage-image img.stage-image-overlay.stage-image-progressive {
   opacity: 1;
