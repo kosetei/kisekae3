@@ -692,6 +692,37 @@ test('着替えなし（キャラの元画像）からも動画を作れ、服�
   assert.equal(cleared.status, 200);
 });
 
+function dataUrl(buffer, mime = 'image/jpeg') {
+  return `data:${mime};base64,${buffer.toString('base64')}`;
+}
+
+test('登録済みと同じ画像は追加できず、カタログに登録日時が載る', async () => {
+  const catalog = JSON.parse((await request(ctx.port, '/api/catalog')).body.toString('utf8'));
+  const chara1 = catalog.characters.find((c) => c.id === 'chara1');
+  assert.ok(chara1.registeredAt);
+  assert.equal(Number.isNaN(Date.parse(chara1.registeredAt)), false);
+
+  const duplicate = await request(ctx.port, '/api/upload', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'character', image: dataUrl(TINY_JPEG) }),
+  });
+  assert.equal(duplicate.status, 409);
+  assert.match(duplicate.body.toString('utf8'), /chara1/);
+
+  const unique = Buffer.concat([TINY_JPEG.subarray(0, TINY_JPEG.length - 2), Buffer.from([0x00, 0x3f, 0xff, 0xd9])]);
+  const created = await request(ctx.port, '/api/upload', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'character', image: dataUrl(unique) }),
+  });
+  assert.equal(created.status, 201);
+
+  const updated = JSON.parse((await request(ctx.port, '/api/catalog')).body.toString('utf8'));
+  const added = updated.characters.find((c) => c.id === JSON.parse(created.body.toString('utf8')).id);
+  assert.ok(added?.registeredAt);
+});
+
 test('after: stop server', async () => {
   await stopServer(ctx);
 });

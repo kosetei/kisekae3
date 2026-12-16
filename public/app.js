@@ -216,6 +216,11 @@ function latestVideoAt(char) {
   return Number.isFinite(time) ? time : 0;
 }
 
+function registeredAt(char) {
+  const time = Date.parse(char?.registeredAt);
+  return Number.isFinite(time) ? time : 0;
+}
+
 function shuffleCharacters(characters) {
   const shuffled = [...characters];
   for (let i = shuffled.length - 1; i > 0; i--) {
@@ -722,6 +727,8 @@ function sortedCharacterListItems() {
   }
   const characterFolders = groupedCatalogItems(state.catalog.characters, state.catalog.groups.characters);
   const items = [...(characterFolders.find(([group]) => group === state.catalogFolders.characters)?.[1] || [])];
+  // 登録順は新しい登録が先頭。同じ時刻はカタログのID順を保つ
+  items.sort((a, b) => registeredAt(b) - registeredAt(a));
   if (state.characterSort === 'generated') {
     items.sort((a, b) => generatedCount(b) - generatedCount(a));
   } else if (state.characterSort === 'recent') {
@@ -1199,7 +1206,7 @@ function renderCharacterList() {
         </select>
         ${state.randomFolderActive ? '' : `<label for="character-sort">並び替え</label>
         <select id="character-sort">
-          <option value="default" ${state.characterSort === 'default' ? 'selected' : ''}>登録順</option>
+          <option value="default" ${state.characterSort === 'default' ? 'selected' : ''}>登録順（新しい順）</option>
           <option value="generated" ${state.characterSort === 'generated' ? 'selected' : ''}>生成数が多い順</option>
           <option value="recent" ${state.characterSort === 'recent' ? 'selected' : ''}>最近生成した順</option>
           <option value="videos" ${state.characterSort === 'videos' ? 'selected' : ''}>動画生成が多い順</option>

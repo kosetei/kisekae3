@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import './lib/load-env.js'; // .env を読む (他の lib が env を読む前に実行する)
 import { estimateSleep, noteGenerationFinished } from './lib/sleep-estimate.js';
@@ -781,6 +781,7 @@ function scanCatalog() {
       group: item.group || '',
       iconUrl: characterImage?.url ?? null,
       generated,
+      registeredAt: characterImage ? fs.statSync(characterImage.filePath).mtime.toISOString() : null,
       stageVideo: videoPreferences[id] ?? {},
       videoCount: video.count,
       latestVideoAt: video.latestAt || null,
@@ -1431,6 +1432,42 @@ function nextCatalogId(type) {
   return `${prefix}${number}`;
 }
 
+function catalogImageFiles(dir, includeDirectories) {
+  const files = [];
+  for (const entry of readEntries(dir) ?? []) {
+    if (entry.isDirectory()) {
+      if (!includeDirectories) continue;
+      const inner = path.join(dir, entry.name);
+      for (const child of readEntries(inner) ?? []) {
+        if (isImage(child.name) && isReportableFile(inner, child)) {
+          files.push(path.join(inner, child.name));
+        }
+      }
+      continue;
+    }
+    if (isImage(entry.name) && isReportableFile(dir, entry)) {
+      files.push(path.join(dir, entry.name));
+    }
+  }
+  return files;
+}
+
+function catalogItemIdFromImage(dir, filePath) {
+  const relative = path.relative(dir, filePath);
+  const [first] = relative.split(path.sep);
+  return path.basename(first, path.extname(first));
+}
+
+function findDuplicateImage(dir, includeDirectories, data) {
+  const digest = createHash('sha256').update(data).digest('hex');
+  for (const filePath of catalogImageFiles(dir, includeDirectories)) {
+    if (createHash('sha256').update(fs.readFileSync(filePath)).digest('hex') === digest) {
+      return catalogItemIdFromImage(dir, filePath);
+    }
+  }
+  return null;
+}
+
 function handleUpload(res, body) {
   const { type, image, alias: requestedAlias } = body ?? {};
   if (!['character', 'clothes'].includes(type)) {
@@ -1460,6 +1497,11 @@ function handleUpload(res, body) {
   }
   const fileType = UPLOAD_TYPES.get(mimeType);
   if (!fileType.matches(data)) return json(res, 400, { error: 'Image content does not match its file type' });
+
+  const duplicateId = findDuplicateImage(targetDir, type === 'character', data);
+  if (duplicateId) {
+    return json(res, 409, { error: `同じ画像がすでに登録されています: ${duplicateId}` });
+  }
 
   if (identifierExists(targetDir, id, type === 'character')) {
     return json(res, 409, { error: `ID already exists: ${id}` });
