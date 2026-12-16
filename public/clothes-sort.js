@@ -3,7 +3,7 @@
   'use strict';
 
   const STORAGE_KEY = 'kisekae3-clothes-sort';
-  const SORTS = ['default', 'generated', 'generated-asc', 'random'];
+  const SORTS = ['default', 'generated', 'generated-asc', 'videos', 'videos-recent', 'random'];
 
   function loadSort(storage) {
     try {
@@ -39,6 +39,16 @@
   function generatedCountLabel(count) {
     const n = Number.isInteger(count) && count >= 0 ? count : 0;
     return `全${n}回`;
+  }
+
+  function videoCount(dress) {
+    const count = Number(dress && dress.videoCount);
+    return Number.isInteger(count) && count >= 0 ? count : 0;
+  }
+
+  function latestVideoAt(dress) {
+    const time = Date.parse(dress && dress.latestVideoAt);
+    return Number.isFinite(time) ? time : 0;
   }
 
   function shuffle(items, random) {
@@ -91,6 +101,20 @@
       decorated.sort((a, b) => (a.count - b.count) * direction || a.index - b.index);
       return decorated.map((entry) => entry.item);
     }
+    if (sort === 'videos' || sort === 'videos-recent') {
+      const decorated = list.map((item, index) => ({
+        item,
+        index,
+        count: videoCount(item),
+        latest: latestVideoAt(item),
+      }));
+      decorated.sort((a, b) => (
+        sort === 'videos'
+          ? (b.count - a.count)
+          : (b.latest - a.latest || b.count - a.count)
+      ) || a.index - b.index);
+      return decorated.map((entry) => entry.item);
+    }
     return list;
   }
 
@@ -101,6 +125,8 @@
     saveSort,
     generatedCount,
     generatedCountLabel,
+    videoCount,
+    latestVideoAt,
     shuffle,
     shuffleIds,
     mergeRandomIds,

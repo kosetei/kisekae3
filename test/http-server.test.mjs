@@ -519,6 +519,54 @@ test('生成はサーバー側キューに入り、完了をポーリングで�
   assert.equal(catalog.characters[0].generated.d1.length, 2);
 });
 
+test('動画を2回作ると別ファイルで残り、一覧と要約に両方出る', async () => {
+  const payload = JSON.stringify({
+    character: 'chara1',
+    dress: 'd1',
+    file: 'd1__2026-12-01T00-00-00-000-abcd1234.png',
+  });
+
+  async function animateOnce() {
+    const created = await request(ctx.port, '/api/animate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: payload,
+    });
+    assert.equal(created.status, 202);
+    const jobId = JSON.parse(created.body.toString('utf8')).job.id;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const res = await request(ctx.port, '/api/animate-jobs');
+      const snapshot = JSON.parse(res.body.toString('utf8'));
+      const done = snapshot.jobs.find((job) => job.id === jobId && job.status === 'completed');
+      if (done) return done;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error('動画ジョブが完了しませんでした');
+  }
+
+  const first = await animateOnce();
+  const second = await animateOnce();
+  assert.notEqual(first.result.file, second.result.file);
+  for (const file of [first.result.file, second.result.file]) {
+    assert.match(file, /^d1__2026-12-01T00-00-00-000-abcd1234__.*\.mp4\.txt$/);
+    assert.ok(fs.existsSync(path.join(ctx.store, 'videos', 'chara1', file)), file);
+  }
+
+  const list = JSON.parse((await request(
+    ctx.port,
+    `/api/videos?character=chara1&file=${encodeURIComponent('d1__2026-12-01T00-00-00-000-abcd1234.png')}`,
+  )).body.toString('utf8'));
+  assert.equal(list.videos.length, 2);
+  assert.deepEqual(new Set(list.videos.map((video) => video.file)), new Set([first.result.file, second.result.file]));
+
+  const summary = JSON.parse((await request(
+    ctx.port,
+    '/api/videos-summary?character=chara1',
+  )).body.toString('utf8'));
+  assert.equal(summary.byFile['d1__2026-12-01T00-00-00-000-abcd1234.png'], 2);
+});
+
 test('after: stop server', async () => {
   await stopServer(ctx);
 });

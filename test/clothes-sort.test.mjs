@@ -67,6 +67,21 @@ test('多い順・少ない順は回数で並べ、同じ回数なら元の順�
   assert.deepEqual(ids(ClothesSort.sortClothes(withCounts, 'generated')), ['d2', 'd3', 'd1']);
 });
 
+test('動画の多い順と最近生成した順はカタログの件数と時刻を使う', () => {
+  const clothes = [
+    { id: 'd1', videoCount: 1, latestVideoAt: '2026-01-02T00:00:00.000Z' },
+    { id: 'd2', videoCount: 4, latestVideoAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'd3', videoCount: 4, latestVideoAt: '2026-01-03T00:00:00.000Z' },
+    { id: 'd4' },
+  ];
+  assert.deepEqual(ids(ClothesSort.sortClothes(clothes, 'videos')), ['d2', 'd3', 'd1', 'd4']);
+  assert.deepEqual(ids(ClothesSort.sortClothes(clothes, 'videos-recent')), ['d3', 'd1', 'd2', 'd4']);
+  assert.equal(ClothesSort.videoCount({ videoCount: 2 }), 2);
+  assert.equal(ClothesSort.videoCount({}), 0);
+  assert.equal(ClothesSort.latestVideoAt({ latestVideoAt: '2026-01-01T00:00:00.000Z' }) > 0, true);
+  assert.equal(ClothesSort.latestVideoAt({}), 0);
+});
+
 test('ランダム順は渡した ID の順を保ち、未知の服は末尾に足す', () => {
   const ordered = ClothesSort.sortClothes(clothes, 'random', { randomIds: ['d3', 'd1'] });
   assert.deepEqual(ids(ordered).slice(0, 2), ['d3', 'd1']);

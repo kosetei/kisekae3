@@ -177,6 +177,18 @@ async function executeVideoJob(job) {
   return finalizeVideoJob(job, result);
 }
 
+// 過去の生成では同じファイル名への上書きで重複エントリが残るため、実ファイルごとに寄せる
+function uniqueVideoItems(items) {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set();
+  return items.filter((item) => {
+    const file = item?.file;
+    if (!file || seen.has(file)) return false;
+    seen.add(file);
+    return true;
+  });
+}
+
 function finalizeVideoJob(job, result) {
   const outDir = job.outDir;
   const filePath = path.join(outDir, result.file);
@@ -194,7 +206,10 @@ function finalizeVideoJob(job, result) {
     mock: Boolean(result.mock),
   });
   // keep latest 10 per source
-  meta[key] = meta[key].slice(0, 10);
+  meta[key] = uniqueVideoItems(meta[key].slice(0, 10));
+  for (const sourceFile of Object.keys(meta)) {
+    meta[sourceFile] = uniqueVideoItems(meta[sourceFile]);
+  }
   fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
   return {
     status: 'generated',
@@ -206,9 +221,43 @@ function finalizeVideoJob(job, result) {
   };
 }
 
+function summarizeCharacterVideos(characterId, metadata) {
+  const meta = readVideoMeta(characterId);
+  const byDress = new Map();
+  let count = 0;
+  let latestAt = '';
+  for (const [sourceFile, items] of Object.entries(meta)) {
+    if (!Array.isArray(items)) continue;
+    const base = path.basename(String(sourceFile), path.extname(String(sourceFile)));
+    const variantId = base.split('__')[0] || base;
+    const dressId = metadata?.clothes?.[variantId]?.variantOf || variantId;
+    for (const item of items) {
+      if (!item?.file) continue;
+      if (!fs.existsSync(path.join(VIDEOS_DIR, characterId, item.file))) continue;
+      count += 1;
+      const createdAt = typeof item.createdAt === 'string' ? item.createdAt : '';
+      if (createdAt > latestAt) latestAt = createdAt;
+      if (!isCatalogItemId(dressId)) continue;
+      const current = byDress.get(dressId) || { count: 0, latestAt: '' };
+      current.count += 1;
+      if (createdAt > current.latestAt) current.latestAt = createdAt;
+      byDress.set(dressId, current);
+    }
+  }
+  return { count, latestAt, byDress };
+}
+
 function readVideoMeta(character) {
   const metaPath = path.join(VIDEOS_DIR, character, '_videos.json');
-  try { return JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch { return {}; }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const meta = {};
+    for (const [sourceFile, items] of Object.entries(parsed)) {
+      meta[sourceFile] = uniqueVideoItems(items);
+    }
+    return meta;
+  } catch { return {}; }
 }
 
 function listVideosFor(character, sourceFile) {
@@ -350,11 +399,11 @@ function catalogFingerprint() {
       if (isImage(entry.name)) stamp(path.join(dir, entry.name));
     }
   };
-  for (const file of [CLOTHES_DIR, CHARACTERS_DIR, GENERATED_DIR,
+  for (const file of [CLOTHES_DIR, CHARACTERS_DIR, GENERATED_DIR, VIDEOS_DIR,
     PROMPT_SETTINGS_FILE, GENERATED_PREFERENCES_FILE, GENERATED_METADATA_FILE, CATALOG_METADATA_FILE]) {
     stamp(file);
   }
-  for (const parent of [CHARACTERS_DIR, GENERATED_DIR]) {
+  for (const parent of [CHARACTERS_DIR, GENERATED_DIR, VIDEOS_DIR]) {
     for (const entry of readEntries(parent) ?? []) {
       if (entry.isDirectory()) stamp(path.join(parent, entry.name));
     }
@@ -649,6 +698,7 @@ function scanCatalog() {
   }
 
   const characters = [];
+  const dressVideoStats = new Map();
   for (const id of characterIds) {
     const characterImage = findCharacterImage(CHARACTERS_DIR, id, characterEntries);
     const index = generatedIndex(path.join(GENERATED_DIR, id));
@@ -674,12 +724,21 @@ function scanCatalog() {
     }
 
     const item = metadata.characters[id] ?? {};
+    const video = summarizeCharacterVideos(id, metadata);
+    for (const [dressId, stat] of video.byDress) {
+      const agg = dressVideoStats.get(dressId) || { count: 0, latestAt: '' };
+      agg.count += stat.count;
+      if (stat.latestAt > agg.latestAt) agg.latestAt = stat.latestAt;
+      dressVideoStats.set(dressId, agg);
+    }
     characters.push({
       id,
       name: item.alias || id.slice(0, 100),
       group: item.group || '',
       iconUrl: characterImage?.url ?? null,
       generated,
+      videoCount: video.count,
+      latestVideoAt: video.latestAt || null,
     });
   }
   characters.sort((a, b) => naturalSort(a.id, b.id));
@@ -693,7 +752,10 @@ function scanCatalog() {
     }
   }
   for (const dress of clothes) {
+    const video = dressVideoStats.get(dress.id);
     dress.generatedCount = generatedCounts.get(dress.id) || 0;
+    dress.videoCount = video?.count || 0;
+    dress.latestVideoAt = video?.latestAt || null;
   }
 
   const result = {

@@ -42,7 +42,7 @@ const state = {
   settingsReady: false,
   selectedCatalogItems: { character: new Set(), clothes: new Set() },
   catalogFolders: { characters: savedCharacterList.folder, clothes: '' },
-  characterSort: ['default', 'generated', 'recent'].includes(savedCharacterList.sort) ? savedCharacterList.sort : 'generated',
+  characterSort: ['default', 'generated', 'recent', 'videos', 'videos-recent'].includes(savedCharacterList.sort) ? savedCharacterList.sort : 'generated',
   characterLoadedCount: savedCharacterList.loadedCount,
   characterReturnId: savedCharacterList.lastCardId,
   characterLayout: ['masonry', 'cover', 'contain'].includes(savedCharacterLayout)
@@ -73,6 +73,7 @@ const state = {
   videoJobs: [], // /api/animate-jobs snapshot
   videoSummary: {}, // sourceFile -> video count for current character
   videoList: {}, // key: sourceFile -> videos[]
+  videoListAutoLoadSuppressed: false,
   generationSettings: null,
   stageImageRequest: 0,
   stageCharacter: null,
@@ -208,6 +209,11 @@ function latestGeneratedAt(char) {
     const createdAt = Date.parse(version.createdAt);
     return Number.isFinite(createdAt) ? Math.max(latest, createdAt) : latest;
   }, 0);
+}
+
+function latestVideoAt(char) {
+  const time = Date.parse(char?.latestVideoAt);
+  return Number.isFinite(time) ? time : 0;
 }
 
 function shuffleCharacters(characters) {
@@ -369,6 +375,8 @@ function clothesSortSelectHtml(selectId) {
       ${option('default', '登録順')}
       ${option('generated', '生成回数が多い順')}
       ${option('generated-asc', '生成回数が少ない順')}
+      ${option('videos', '動画生成が多い順')}
+      ${option('videos-recent', '最近動画を生成した順')}
       ${option('random', 'ランダム順')}
     </select>
     <button type="button" class="clothes-reshuffle" data-clothes-reshuffle ${current === 'random' ? '' : 'hidden'}>シャッフル</button>`;
@@ -377,7 +385,9 @@ function clothesSortSelectHtml(selectId) {
 function clothesGeneratedCountLabel(dress) {
   const CS = window.ClothesSort;
   if (!CS) return '';
-  return CS.generatedCountLabel(CS.generatedCount(dress, state.catalog.characters));
+  const generated = CS.generatedCountLabel(CS.generatedCount(dress, state.catalog.characters));
+  const videos = CS.videoCount(dress);
+  return videos ? `${generated} · 動画 ${videos}` : generated;
 }
 
 function bindClothesSortControls() {
@@ -698,6 +708,10 @@ function sortedCharacterListItems() {
     items.sort((a, b) => generatedCount(b) - generatedCount(a));
   } else if (state.characterSort === 'recent') {
     items.sort((a, b) => latestGeneratedAt(b) - latestGeneratedAt(a));
+  } else if (state.characterSort === 'videos') {
+    items.sort((a, b) => (b.videoCount || 0) - (a.videoCount || 0) || generatedCount(b) - generatedCount(a));
+  } else if (state.characterSort === 'videos-recent') {
+    items.sort((a, b) => latestVideoAt(b) - latestVideoAt(a) || (b.videoCount || 0) - (a.videoCount || 0) || generatedCount(b) - generatedCount(a));
   }
   return items;
 }
@@ -708,7 +722,7 @@ function characterCardHtml(c) {
     <a class="card character-card" href="#/char/${esc(c.id)}" data-character-id="${esc(c.id)}" aria-label="${esc(c.name)}">
       ${c.iconUrl ? `<span class="character-card-media"><img data-src="${esc(window.CharacterSlideshow ? window.CharacterSlideshow.listDisplayUrl(c.iconUrl) : c.iconUrl)}" alt="" /></span>` : '<div class="noimg">No icon</div>'}
       <div class="meta">
-        <span class="count">${generatedCount(c)} / ${state.catalog.clothes.length} 生成済み</span>
+        <span class="count">${generatedCount(c)} / ${state.catalog.clothes.length} 生成済み${c.videoCount ? ` · 動画 ${c.videoCount}` : ''}</span>
       </div>
     </a>`;
 }
@@ -1170,6 +1184,8 @@ function renderCharacterList() {
           <option value="default" ${state.characterSort === 'default' ? 'selected' : ''}>登録順</option>
           <option value="generated" ${state.characterSort === 'generated' ? 'selected' : ''}>生成数が多い順</option>
           <option value="recent" ${state.characterSort === 'recent' ? 'selected' : ''}>最近生成した順</option>
+          <option value="videos" ${state.characterSort === 'videos' ? 'selected' : ''}>動画生成が多い順</option>
+          <option value="videos-recent" ${state.characterSort === 'videos-recent' ? 'selected' : ''}>最近動画を生成した順</option>
         </select>`}
         <span class="character-list-toolbar-end">
           <span class="character-list-count">${items.length}キャラ</span>
@@ -2025,10 +2041,12 @@ function renderCharacterView() {
   const imageManager = app.querySelector('.image-manager');
   if (imageManager) {
     imageManager.addEventListener('toggle', () => {
+      const wasOpen = state.imageManagerOpen;
       state.imageManagerOpen = imageManager.open;
-      if (imageManager.open) { void loadVideoStatusForCharacter().then(() => loadVideoListsForCurrentSelection()); }
+      // 再描画で生成された開いた要素でも toggle が発火するため、状態と一致する場合は取得しない
+      if (imageManager.open && wasOpen !== imageManager.open) { void loadVideoStatusForCharacter().then(() => loadVideoListsForCurrentSelection()); }
     });
-    if (state.imageManagerOpen) { void loadVideoStatusForCharacter().then(() => loadVideoListsForCurrentSelection()); }
+    if (state.imageManagerOpen && !state.videoListAutoLoadSuppressed) { void loadVideoStatusForCharacter().then(() => loadVideoListsForCurrentSelection()); }
   }
   app.querySelectorAll('[data-primary-image]').forEach((button) => {
     button.addEventListener('click', () => setPrimaryImage(button.dataset.primaryImage));
@@ -2874,7 +2892,6 @@ async function loadVideoListsForCurrentSelection() {
   const sel = state.selectedDress;
   if (!char || !sel) return;
   const versions = generatedVersions(char, sel);
-  let changed = false;
   for (const v of versions) {
     const knownCount = state.videoSummary[v.file] || 0;
     const loaded = state.videoList[v.file];
@@ -2882,9 +2899,18 @@ async function loadVideoListsForCurrentSelection() {
     if (loaded && loaded.length === knownCount) continue;
     if (loaded && knownCount === 0) continue;
     await refreshVideoList(char.id, v.file);
-    changed = true;
   }
-  if (changed && state.imageManagerOpen) renderCharacterView();
+  // ステージの動画プレビュー取得などで先に読み込み済みの場合も、描画済みの
+  // 「動画一覧を読み込み中…」が残らないよう開いている間は必ず再描画する。
+  // 再描画で自動取得が再発しないよう、その描画の間だけ自動取得を抑止する。
+  if (state.imageManagerOpen && state.currentCharacter === char.id && state.selectedDress === sel) {
+    state.videoListAutoLoadSuppressed = true;
+    try {
+      renderCharacterView();
+    } finally {
+      state.videoListAutoLoadSuppressed = false;
+    }
+  }
 }
 
 async function deleteGeneratedImage(file) {
