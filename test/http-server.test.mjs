@@ -567,6 +567,46 @@ test('動画を2回作ると別ファイルで残り、一覧と要約に両方�
   assert.equal(summary.byFile['d1__2026-12-01T00-00-00-000-abcd1234.png'], 2);
 });
 
+test('サムネ動画を選んで保存し、解除するとカタログの stageVideo に反映される', async () => {
+  const sourceFile = 'd1__2026-12-01T00-00-00-000-abcd1234.png';
+  const list = JSON.parse((await request(
+    ctx.port,
+    `/api/videos?character=chara1&file=${encodeURIComponent(sourceFile)}`,
+  )).body.toString('utf8'));
+  assert.equal(list.videos.length, 2);
+  const older = list.videos[1];
+  assert.ok(older.file);
+
+  async function catalogStageVideo() {
+    const catalog = JSON.parse((await request(ctx.port, '/api/catalog')).body.toString('utf8'));
+    return catalog.characters.find((c) => c.id === 'chara1')?.stageVideo?.d1;
+  }
+  assert.equal(await catalogStageVideo(), undefined);
+
+  const missing = await request(ctx.port, '/api/video-selection', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ character: 'chara1', dress: 'd1', file: 'nope.mp4', sourceFile }),
+  });
+  assert.equal(missing.status, 404);
+
+  const saved = await request(ctx.port, '/api/video-selection', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ character: 'chara1', dress: 'd1', file: older.file, sourceFile }),
+  });
+  assert.equal(saved.status, 200);
+  assert.equal(await catalogStageVideo(), older.file);
+
+  const cleared = await request(ctx.port, '/api/video-selection', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ character: 'chara1', dress: 'd1', file: null, sourceFile }),
+  });
+  assert.equal(cleared.status, 200);
+  assert.equal(await catalogStageVideo(), undefined);
+});
+
 test('after: stop server', async () => {
   await stopServer(ctx);
 });

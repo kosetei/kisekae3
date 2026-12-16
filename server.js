@@ -35,6 +35,7 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 const STORE_DIR = path.join(ROOT, 'store');
 const PROMPT_SETTINGS_FILE = path.join(STORE_DIR, 'prompt-settings.json');
 const GENERATED_PREFERENCES_FILE = path.join(STORE_DIR, 'generated-preferences.json');
+const VIDEO_PREFERENCES_FILE = path.join(STORE_DIR, 'video-preferences.json');
 const GENERATED_METADATA_FILE = path.join(STORE_DIR, 'generated-metadata.json');
 const CATALOG_METADATA_FILE = path.join(STORE_DIR, 'catalog-metadata.json');
 const CLOTHES_DIR = path.join(STORE_DIR, 'clothes');
@@ -400,7 +401,7 @@ function catalogFingerprint() {
     }
   };
   for (const file of [CLOTHES_DIR, CHARACTERS_DIR, GENERATED_DIR, VIDEOS_DIR,
-    PROMPT_SETTINGS_FILE, GENERATED_PREFERENCES_FILE, GENERATED_METADATA_FILE, CATALOG_METADATA_FILE]) {
+    PROMPT_SETTINGS_FILE, GENERATED_PREFERENCES_FILE, VIDEO_PREFERENCES_FILE, GENERATED_METADATA_FILE, CATALOG_METADATA_FILE]) {
     stamp(file);
   }
   for (const parent of [CHARACTERS_DIR, GENERATED_DIR, VIDEOS_DIR]) {
@@ -531,6 +532,44 @@ function writeGeneratedPreferences(preferences) {
   }
 }
 
+// 服ごとにステージのサムネ動画として表示するファイル（未指定なら最新の動画）
+function isVideoFile(file) {
+  return typeof file === 'string'
+    && path.basename(file) === file
+    && /\.(mp4|webm|mov)(\.txt)?$/i.test(file);
+}
+
+function readVideoPreferences() {
+  if (!fs.existsSync(VIDEO_PREFERENCES_FILE)) return {};
+  const preferences = JSON.parse(fs.readFileSync(VIDEO_PREFERENCES_FILE, 'utf8'));
+  if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) {
+    throw new Error('Invalid video preferences');
+  }
+  for (const [characterId, clothes] of Object.entries(preferences)) {
+    if (!SAFE_ID.test(characterId) || !clothes || typeof clothes !== 'object' || Array.isArray(clothes)) {
+      throw new Error('Invalid video preferences');
+    }
+    for (const [dressId, file] of Object.entries(clothes)) {
+      if (!SAFE_ID.test(dressId) || !isVideoFile(file)) {
+        throw new Error('Invalid video preferences');
+      }
+    }
+  }
+  return preferences;
+}
+
+function writeVideoPreferences(preferences) {
+  fs.mkdirSync(STORE_DIR, { recursive: true });
+  const temporaryFile = `${VIDEO_PREFERENCES_FILE}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporaryFile, JSON.stringify(preferences, null, 2), 'utf8');
+    fs.renameSync(temporaryFile, VIDEO_PREFERENCES_FILE);
+    invalidateCatalogCache();
+  } finally {
+    if (fs.existsSync(temporaryFile)) fs.unlinkSync(temporaryFile);
+  }
+}
+
 function validateGeneratedMetadata(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('Invalid generated image metadata');
@@ -647,6 +686,7 @@ function scanCatalog() {
   if (key === CATALOG_CACHE.key) return CATALOG_CACHE.value;
 
   const generatedPreferences = readGeneratedPreferences();
+  const videoPreferences = readVideoPreferences();
   const metadata = readCatalogMetadata();
 
   const clothingImages = [];
@@ -737,6 +777,7 @@ function scanCatalog() {
       group: item.group || '',
       iconUrl: characterImage?.url ?? null,
       generated,
+      stageVideo: videoPreferences[id] ?? {},
       videoCount: video.count,
       latestVideoAt: video.latestAt || null,
     });
@@ -1004,6 +1045,40 @@ function handleGeneratedSelection(res, body) {
   preferences[request.character][request.dress] = request.file;
   writeGeneratedPreferences(preferences);
   return json(res, 200, { character: request.character, dress: request.dress, file: request.file });
+}
+
+function handleVideoSelection(res, body) {
+  const { character, dress, file, sourceFile } = body ?? {};
+  if (!SAFE_ID.test(character ?? '') || !SAFE_ID.test(dress ?? '')) {
+    return json(res, 400, { error: 'character/dress id must be alphanumeric' });
+  }
+
+  const preferences = readVideoPreferences();
+  if (file === null) {
+    if (preferences[character]?.[dress]) {
+      delete preferences[character][dress];
+      if (!Object.keys(preferences[character]).length) delete preferences[character];
+    }
+    writeVideoPreferences(preferences);
+    return json(res, 200, { character, dress, file: null });
+  }
+
+  if (!isVideoFile(file)
+    || typeof sourceFile !== 'string'
+    || path.basename(sourceFile) !== sourceFile) {
+    return json(res, 400, { error: 'file/sourceFile must be a filename' });
+  }
+  if (!findGeneratedImage(character, dress, sourceFile)) {
+    return json(res, 404, { error: 'generated image not found' });
+  }
+  if (!listVideosFor(character, sourceFile).some((video) => video.file === file)) {
+    return json(res, 404, { error: 'video not found' });
+  }
+
+  preferences[character] ??= {};
+  preferences[character][dress] = file;
+  writeVideoPreferences(preferences);
+  return json(res, 200, { character, dress, file });
 }
 
 function handleDeleteGeneratedImage(res, body) {
@@ -2000,6 +2075,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/generated-selection' && req.method === 'PUT') {
       return handleGeneratedSelection(res, await readBody(req));
+    }
+    if (pathname === '/api/video-selection' && req.method === 'PUT') {
+      return handleVideoSelection(res, await readBody(req));
     }
     if (pathname === '/api/generated-settings' && req.method === 'GET') {
       return handleGetGeneratedSettings(res, url.searchParams);

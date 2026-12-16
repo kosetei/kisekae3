@@ -1779,7 +1779,7 @@ function renderCharacterView() {
             const parts = [];
             if (vJob === 'running') parts.push('動画生成中');
             else if (vJob === 'queued') parts.push('動画生成待ち');
-            if (hasVideo) parts.push(videoPreviewAllowed() ? '最新の動画を無音ループで表示中' : '回線が遅いため動画プレビューは停止中');
+            if (hasVideo) parts.push(videoPreviewAllowed() ? `${dressStageVideo(char, sel).selected ? '選んだ動画' : '最新の動画'}を無音ループで表示中` : '回線が遅いため動画プレビューは停止中');
             return parts.length ? ` / ${parts.join(' / ')}` : ' / 動画なし';
           })()}
         </p>
@@ -1830,7 +1830,7 @@ function renderCharacterView() {
                   else if (job?.status === 'queued') parts.push(`<span class="badge" style="background:#555;color:#fff;">動画待ち${job.seconds ? ` ${esc(job.seconds)}秒` : ''}</span>`);
                   else if (job?.status === 'failed') parts.push('<span class="badge" style="background:#8a2a2a;color:#fff;">動画失敗</span>');
                   if (count > 0) parts.push(`<span class="badge" style="background:#1f6a3a;color:#fff;">動画あり ${count}件</span>`);
-                  const viewer = videoViewerHtml(version.file, vids);
+                  const viewer = videoViewerHtml(version.file, vids, char.stageVideo?.[sel]);
                   const pending = !vids.length && count > 0 ? '<span class="hint">動画一覧を読み込み中…</span>' : '';
                   if (!parts.length && !viewer && !pending) return '';
                   return `<div class="generated-image-actions">${parts.join(' ')} ${pending}</div>${viewer}`;
@@ -2064,6 +2064,9 @@ function renderCharacterView() {
   app.querySelectorAll('[data-play-video]').forEach((button) => {
     button.addEventListener('click', () => playGeneratedVideo(button.dataset.videoFile, button.dataset.playVideo, button));
   });
+  app.querySelectorAll('[data-stage-video]').forEach((button) => {
+    button.addEventListener('click', () => setStageVideo(button.dataset.stageVideo, button.dataset.stageSource));
+  });
   app.querySelectorAll('[data-delete-image]').forEach((button) => {
     button.addEventListener('click', () => deleteGeneratedImage(button.dataset.deleteImage));
   });
@@ -2250,16 +2253,22 @@ let stageSwitchPlan = null;
 
 let stageVideoRequest = 0;
 
-function latestDressVideo(char, dressId) {
+function dressStageVideo(char, dressId) {
   const versions = generatedVersions(char, dressId);
+  const preferredFile = char?.stageVideo?.[dressId];
   let latest = null;
   for (const version of versions) {
     for (const video of state.videoList[version.file] || []) {
       if (!video?.url) continue;
+      if (preferredFile && video.file === preferredFile) return { video, selected: true };
       if (!latest || String(video.createdAt || '') > String(latest.createdAt || '')) latest = video;
     }
   }
-  return latest;
+  return { video: latest, selected: false };
+}
+
+function latestDressVideo(char, dressId) {
+  return dressStageVideo(char, dressId).video;
 }
 
 function clearStageVideo(stage = document.getElementById('stage')) {
@@ -2633,6 +2642,31 @@ async function setPrimaryImage(file) {
   }
 }
 
+async function setStageVideo(videoFile, sourceFile) {
+  if (state.imageActionBusy || !videoFile || !sourceFile) return;
+  const character = state.currentCharacter;
+  const dress = state.selectedDress;
+  if (!character || !dress) return;
+  const clearing = findCharacter(character)?.stageVideo?.[dress] === videoFile;
+  state.imageActionBusy = true;
+  setStatus(clearing ? 'サムネ動画の選択を解除中…' : 'サムネ動画を保存中…');
+  renderCharacterView();
+  try {
+    await api('/api/video-selection', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ character, dress, file: clearing ? null : videoFile, sourceFile }),
+    });
+    await refreshCatalog();
+    setStatus(clearing ? 'サムネ動画の選択を解除しました（最新の動画を表示します）' : 'サムネに表示する動画を保存しました');
+  } catch (error) {
+    setStatus(`サムネ動画の保存失敗: ${error.message}`);
+  } finally {
+    state.imageActionBusy = false;
+    renderCharacterView();
+  }
+}
+
 async function showGenerationSettings(file) {
   const dialog = document.getElementById('generation-settings-dialog');
   if (!dialog) return;
@@ -2848,7 +2882,7 @@ function videoTimeLabel(video, index) {
   return index === 0 ? `最新 — ${formatted}` : formatted;
 }
 
-function videoViewerHtml(file, vids) {
+function videoViewerHtml(file, vids, stageVideoFile) {
   if (!vids.length) return '';
   const selectedUrl = vids.some((video) => video.url === state.selectedVideo[file])
     ? state.selectedVideo[file]
@@ -2858,6 +2892,7 @@ function videoViewerHtml(file, vids) {
     <div class="generated-video-list">
       ${vids.map((video, index) => `
         <button type="button" class="${video.url === selectedUrl ? 'active' : ''}" data-play-video="${esc(video.url)}" data-video-file="${esc(file)}">${esc(videoTimeLabel(video, index))}</button>
+        <button type="button" data-stage-video="${esc(video.file)}" data-stage-source="${esc(file)}" aria-label="${video.file === stageVideoFile ? 'サムネ表示の選択を解除' : 'この動画をサムネに表示'}">${video.file === stageVideoFile ? 'サムネ解除' : 'サムネにする'}</button>
         <a class="button-link" href="${esc(video.url)}" target="_blank" rel="noopener">開く</a>`).join('')}
     </div>
   </div>`;
