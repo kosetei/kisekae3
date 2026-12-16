@@ -42,6 +42,8 @@ const CLOTHES_DIR = path.join(STORE_DIR, 'clothes');
 const CHARACTERS_DIR = path.join(STORE_DIR, 'characters');
 const GENERATED_DIR = path.join(STORE_DIR, 'generated');
 const VIDEOS_DIR = path.join(STORE_DIR, 'videos');
+// 着替えなし（キャラの元画像）を服一覧に並べるための疑似的な服ID
+const CHARACTER_DRESS_ID = '__character__';
 const PORT = Number(process.env.PORT || 3000);
 const gpuLease = createLeaseSession({
   freeGpuMemory: () => freeComfyMemoryIfIdle(),
@@ -205,6 +207,7 @@ function finalizeVideoJob(job, result) {
     sourceFile: job.sourceFile,
     promptId: result.promptId || job.promptId || null,
     mock: Boolean(result.mock),
+    ...(job.sourceKind ? { sourceKind: job.sourceKind } : {}),
   });
   // keep latest 10 per source
   meta[key] = uniqueVideoItems(meta[key].slice(0, 10));
@@ -238,6 +241,7 @@ function summarizeCharacterVideos(characterId, metadata) {
       count += 1;
       const createdAt = typeof item.createdAt === 'string' ? item.createdAt : '';
       if (createdAt > latestAt) latestAt = createdAt;
+      if (item.sourceKind === 'character') continue;
       if (!isCatalogItemId(dressId)) continue;
       const current = byDress.get(dressId) || { count: 0, latestAt: '' };
       current.count += 1;
@@ -1068,7 +1072,12 @@ function handleVideoSelection(res, body) {
     || path.basename(sourceFile) !== sourceFile) {
     return json(res, 400, { error: 'file/sourceFile must be a filename' });
   }
-  if (!findGeneratedImage(character, dress, sourceFile)) {
+  if (dress === CHARACTER_DRESS_ID) {
+    const characterImage = findCharacterImage(CHARACTERS_DIR, character);
+    if (!characterImage || path.basename(characterImage.filePath) !== sourceFile) {
+      return json(res, 404, { error: 'character image not found' });
+    }
+  } else if (!findGeneratedImage(character, dress, sourceFile)) {
     return json(res, 404, { error: 'generated image not found' });
   }
   if (!listVideosFor(character, sourceFile).some((video) => video.file === file)) {
@@ -1142,9 +1151,22 @@ function handleGetGeneratedSettings(res, query) {
 async function handleAnimate(res, body) {
   const request = validateGeneratedImageRequest(body);
   if (request.error) return json(res, 400, { error: request.error });
-  const image = findGeneratedImage(request.character, request.dress, request.file);
-  if (!image) return json(res, 404, { error: 'generated image not found' });
-  const imagePath = path.join(STORE_DIR, 'generated', request.character, image.file);
+  const isCharacterSource = request.dress === CHARACTER_DRESS_ID;
+  let imagePath;
+  let imageStem;
+  if (isCharacterSource) {
+    const characterImage = findCharacterImage(CHARACTERS_DIR, request.character);
+    if (!characterImage || path.basename(characterImage.filePath) !== request.file) {
+      return json(res, 404, { error: 'character image not found' });
+    }
+    imagePath = characterImage.filePath;
+    imageStem = request.character;
+  } else {
+    const image = findGeneratedImage(request.character, request.dress, request.file);
+    if (!image) return json(res, 404, { error: 'generated image not found' });
+    imagePath = path.join(STORE_DIR, 'generated', request.character, image.file);
+    imageStem = path.basename(request.file, path.extname(request.file));
+  }
 
   const parts = videoPartsFromAnimateBody(body);
   const assembled = parts ? assembleVideoPrompt(parts) : '';
@@ -1164,7 +1186,6 @@ async function handleAnimate(res, body) {
 
   const outDir = path.join(VIDEOS_DIR, request.character);
   fs.mkdirSync(outDir, { recursive: true });
-  const imageStem = path.basename(request.file, path.extname(request.file));
   const generatorJob = {
     imageFile: imagePath,
     outDir,
@@ -1179,6 +1200,7 @@ async function handleAnimate(res, body) {
     character: request.character,
     dress: request.dress,
     sourceFile: request.file,
+    sourceKind: isCharacterSource ? 'character' : undefined,
     seconds,
     outDir,
     generatorJob,

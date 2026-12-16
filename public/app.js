@@ -338,8 +338,25 @@ function effectiveDressFilter() {
   return { filter, auto: true, reason: `${comfyuiStatusLabel(comfyui)}${comfyui.checked || comfyui.state === 'unknown' ? '' : '（前回の状態）'}` };
 }
 
+// 着替えなし（キャラの元画像）を服一覧に並べるための疑似的な服ID。サーバー側と合わせる
+const CHARACTER_DRESS_ID = '__character__';
+
+function characterSourceFile(char) {
+  if (!char?.iconUrl) return null;
+  try {
+    return decodeURIComponent(char.iconUrl.split('?')[0].split('/').pop()) || null;
+  } catch {
+    return char.iconUrl.split('?')[0].split('/').pop() || null;
+  }
+}
+
 function generatedVersions(char, dressId) {
-  return char.generated[dressId] || [];
+  if (dressId === CHARACTER_DRESS_ID) {
+    const file = characterSourceFile(char);
+    if (!file) return [];
+    return [{ file, url: char.iconUrl, createdAt: '', primary: false, characterSource: true }];
+  }
+  return char.generated?.[dressId] || [];
 }
 
 function scopedDressesForCharacter() {
@@ -679,6 +696,7 @@ function selectedVersion(char, dressId) {
 }
 
 function versionLabel(version, index) {
+  if (version.characterSource) return '元画像';
   const date = new Date(version.createdAt);
   const formattedDate = Number.isNaN(date.getTime()) ? '日時不明' : date.toLocaleString('ja-JP');
   return `${index === 0 ? '最新 — ' : ''}${formattedDate}`;
@@ -1664,7 +1682,7 @@ function renderCharacterView() {
 
   const sel = state.selectedDress;
   const selectedOutfit = state.catalog.clothes.find((dress) => dress.id === sel);
-  const selectedDressName = selectedOutfit?.name || sel;
+  const selectedDressName = sel === CHARACTER_DRESS_ID ? '着替えなし' : (selectedOutfit?.name || sel);
   const selectedVariantId = selectedDressVariant(sel);
   const versions = sel ? generatedVersions(char, sel) : [];
   const selected = sel ? selectedVersion(char, sel) : null;
@@ -1694,8 +1712,28 @@ function renderCharacterView() {
     && !dressMatchesFilter(scopedDresses.find((dress) => dress.id === sel));
   const generatedTotal = versions.length;
   const scopeLabel = state.dressFolderAll ? '全フォルダ' : 'フォルダ内';
-  const dressGridHtml = visibleDresses.length
-    ? `<div class="dress-grid">${visibleDresses.map((d) => {
+  const showCharacterDress = Boolean(char.iconUrl)
+    && dressFilter.filter !== 'ungenerated'
+    && !(dressFilter.filter === 'video' && !dressHasVideo(char, CHARACTER_DRESS_ID));
+  const characterVideoJob = dressVideoJobStatus(char, CHARACTER_DRESS_ID);
+  const characterVideoBadge = characterVideoJob === 'running'
+    ? '<span class="badge" style="background:#7a4b00;color:#fff;">動画生成中</span>'
+    : characterVideoJob === 'queued'
+      ? '<span class="badge" style="background:#555;color:#fff;">動画待ち</span>'
+      : dressHasVideo(char, CHARACTER_DRESS_ID) ? '<span class="badge" style="background:#1f6a3a;color:#fff;">動画あり</span>' : '';
+  const characterVideoCount = state.videoSummary[characterSourceFile(char)] || state.videoList[characterSourceFile(char)]?.length || 0;
+  const characterDressCard = showCharacterDress ? `
+        <button class="card small dress ${sel === CHARACTER_DRESS_ID ? 'selected' : ''}" data-dress="${CHARACTER_DRESS_ID}" aria-label="着替えなし">
+          <img src="${esc(thumbUrl(char.iconUrl))}" alt="" loading="lazy" />
+          <div class="meta">
+            <span>着替えなし</span>
+            <span class="badge done">元画像</span>
+            ${characterVideoBadge}
+            ${characterVideoCount ? `<span class="generated-count">動画 ${characterVideoCount}件</span>` : ''}
+          </div>
+        </button>` : '';
+  const dressGridHtml = visibleDresses.length || characterDressCard
+    ? `<div class="dress-grid">${characterDressCard}${visibleDresses.map((d) => {
         const done = generatedVersions(char, d.id).length > 0;
         const groupTag = state.dressFolderAll ? `<span class="dress-group-tag">${esc(d.group || '未分類')}</span>` : '';
         const hasVideo = done && dressHasVideo(char, d.id);
@@ -1771,7 +1809,7 @@ function renderCharacterView() {
           : dressGridHtml}
         <div class="dress-folder-picker">${renderFolderPicker(dressFolders, state.dressFolder, 'dress', 'dress', { all: true, allActive: state.dressFolderAll })}</div>
         ${sel ? `<p class="stage-caption">
-          選択中の服: ${selUrl ? `生成済み (${versions.length}件)` : `未生成${generation.canPress ? '' : `（${esc(comfyuiStatusLabel())}のため生成できません）`}`}
+          選択中の服: ${selUrl ? (sel === CHARACTER_DRESS_ID ? '元画像を表示中' : `生成済み (${versions.length}件)`) : `未生成${generation.canPress ? '' : `（${esc(comfyuiStatusLabel())}のため生成できません）`}`}
           ${(() => {
             if (!selUrl) return '';
             const vJob = dressVideoJobStatus(char, sel);
@@ -1810,16 +1848,16 @@ function renderCharacterView() {
               <article class="generated-image-card ${version.primary ? 'primary' : ''}">
                 <img src="${esc(thumbUrl(version.url))}" alt="${esc(selectedDressName)} ${esc(versionLabel(version, index))}" loading="lazy" />
                 <div class="generated-image-meta">
-                  ${version.primary ? '<span class="primary-badge">第一選択</span>' : ''}
+                  ${version.primary && !version.characterSource ? '<span class="primary-badge">第一選択</span>' : ''}
                   <span>${esc(versionLabel(version, index))}</span>
                 </div>
                 <div class="generated-image-actions">
-                  <button type="button" data-primary-image="${esc(version.file)}" aria-label="${version.primary ? 'サムネに設定済み' : 'この画像をサムネにする'}" ${version.primary || state.imageActionBusy ? 'disabled' : ''}>
+                  ${version.characterSource ? '' : `<button type="button" data-primary-image="${esc(version.file)}" aria-label="${version.primary ? 'サムネに設定済み' : 'この画像をサムネにする'}" ${version.primary || state.imageActionBusy ? 'disabled' : ''}>
                     サムネ
                   </button>
-                  <button type="button" data-generation-settings="${esc(version.file)}">設定を見る</button>
+                  <button type="button" data-generation-settings="${esc(version.file)}">設定を見る</button>`}
                   <button type="button" data-animate-image="${esc(version.file)}" ${state.imageActionBusy ? 'disabled' : ''}>動画を作る</button>
-                  <button type="button" class="danger-button" data-delete-image="${esc(version.file)}" ${state.imageActionBusy ? 'disabled' : ''}>削除</button>
+                  ${version.characterSource ? '' : `<button type="button" class="danger-button" data-delete-image="${esc(version.file)}" ${state.imageActionBusy ? 'disabled' : ''}>削除</button>`}
                 </div>
                 ${(() => {
                   const vids = state.videoList[version.file] || [];
@@ -1873,7 +1911,7 @@ function renderCharacterView() {
         <div class="generation-actions">
           <button id="generate-all" ${missing.length && generation.canPress ? '' : 'disabled'} ${generation.reason ? 'aria-describedby="generation-unavailable"' : ''}>未生成を一括生成 (${missing.length})</button>
           ${sel && !versions.length ? `<button id="generate-selected" ${generation.canPress ? '' : 'disabled'} ${generation.reason ? 'aria-describedby="generation-unavailable"' : ''}>この服を生成</button>` : ''}
-          <button id="regenerate-selected" ${sel && versions.length && generation.canPress ? '' : 'disabled'} ${generation.reason ? 'aria-describedby="generation-unavailable"' : ''}>選択中を再生成</button>
+          ${sel && sel !== CHARACTER_DRESS_ID ? `<button id="regenerate-selected" ${versions.length && generation.canPress ? '' : 'disabled'} ${generation.reason ? 'aria-describedby="generation-unavailable"' : ''}>選択中を再生成</button>` : ''}
           <label class="hint" for="video-seconds" style="margin-left:8px;">動画秒数</label>
           <input id="video-seconds" type="number" min="1" max="15" step="1" value="${esc(state.videoSeconds)}" style="width:5em;" />
           <button id="animate-selected" ${sel && versions.length ? '' : 'disabled'}>選択中の画像を動画にする</button>

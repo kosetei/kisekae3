@@ -607,6 +607,91 @@ test('サムネ動画を選んで保存し、解除するとカタログの stag
   assert.equal(await catalogStageVideo(), undefined);
 });
 
+test('着替えなし（キャラの元画像）からも動画を作れ、服の件数には数えない', async () => {
+  const payload = JSON.stringify({
+    character: 'chara1',
+    dress: '__character__',
+    file: 'chara1.jpg',
+  });
+
+  async function animateCharacterOnce() {
+    const created = await request(ctx.port, '/api/animate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: payload,
+    });
+    assert.equal(created.status, 202);
+    const jobId = JSON.parse(created.body.toString('utf8')).job.id;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const res = await request(ctx.port, '/api/animate-jobs');
+      const snapshot = JSON.parse(res.body.toString('utf8'));
+      const done = snapshot.jobs.find((job) => job.id === jobId && job.status === 'completed');
+      if (done) return done;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error('キャラ動画ジョブが完了しませんでした');
+  }
+
+  const missing = await request(ctx.port, '/api/animate', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ character: 'chara1', dress: '__character__', file: 'nope.jpg' }),
+  });
+  assert.equal(missing.status, 404);
+
+  const first = await animateCharacterOnce();
+  const second = await animateCharacterOnce();
+  assert.notEqual(first.result.file, second.result.file);
+  for (const file of [first.result.file, second.result.file]) {
+    assert.match(file, /^chara1__.*\.mp4\.txt$/);
+    assert.ok(fs.existsSync(path.join(ctx.store, 'videos', 'chara1', file)), file);
+  }
+
+  const list = JSON.parse((await request(
+    ctx.port,
+    `/api/videos?character=chara1&file=${encodeURIComponent('chara1.jpg')}`,
+  )).body.toString('utf8'));
+  assert.equal(list.videos.length, 2);
+
+  const catalog = JSON.parse((await request(ctx.port, '/api/catalog')).body.toString('utf8'));
+  const chara1 = catalog.characters.find((c) => c.id === 'chara1');
+  const dressD1 = catalog.clothes.find((d) => d.id === 'd1');
+  assert.equal(chara1.videoCount, 4);
+  assert.equal(dressD1.videoCount, 2);
+
+  const older = list.videos[1];
+  const saved = await request(ctx.port, '/api/video-selection', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      character: 'chara1',
+      dress: '__character__',
+      file: older.file,
+      sourceFile: 'chara1.jpg',
+    }),
+  });
+  assert.equal(saved.status, 200);
+
+  const catalog2 = JSON.parse((await request(ctx.port, '/api/catalog')).body.toString('utf8'));
+  assert.equal(
+    catalog2.characters.find((c) => c.id === 'chara1')?.stageVideo?.__character__,
+    older.file,
+  );
+
+  const cleared = await request(ctx.port, '/api/video-selection', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      character: 'chara1',
+      dress: '__character__',
+      file: null,
+      sourceFile: 'chara1.jpg',
+    }),
+  });
+  assert.equal(cleared.status, 200);
+});
+
 test('after: stop server', async () => {
   await stopServer(ctx);
 });
