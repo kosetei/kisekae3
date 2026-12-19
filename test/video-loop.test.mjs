@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { connectVideoLoopInput } from '../lib/generator.js';
+import { applyVideoPromptAlignment, connectVideoLoopInput, videoLoopPromptHeader, workflowToVideoPrompt } from '../lib/generator.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const workflow = JSON.parse(fs.readFileSync(path.join(ROOT, 'workflows', 'fast_h3_i2v.json'), 'utf8'));
@@ -24,6 +24,52 @@ test('ループ指定は last_frame に first_frame と同じ LoadImage を接�
   connectVideoLoopInput(prompt, workflow, 136, prefix);
   assert.deepEqual(prompt[`${prefix}104`].inputs.last_frame, ['136', 0]);
   assert.deepEqual(prompt[`${prefix}104`].inputs.first_frame, ['136', 0]);
+});
+
+function objectInfoFor(workflow, graph) {
+  const nodes = [...workflow.nodes, ...graph.nodes].filter((node) => node.type !== 'MarkdownNote');
+  const info = {};
+  for (const node of nodes) {
+    const required = (info[node.type]?.input?.required ?? {});
+    for (const name of Object.keys(node.widgets_values_named ?? {})) required[name] = [[], {}];
+    for (let i = 0; i < (node.widgets_values ?? []).length; i += 1) required[`w${i}`] = [[], {}];
+    info[node.type] = { input: { required } };
+  }
+  return info;
+}
+
+test('ループ時は先頭行を FL2VA の固定文に差し替え、長さを2桁で書く', () => {
+  const body = 'integrated_multimodal_description: [Shot 1] 同じ絵に戻る。';
+  const current = `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n${body}`;
+  const looped = applyVideoPromptAlignment(current, { loop: true, seconds: 7 });
+  assert.equal(looped, `${videoLoopPromptHeader(7)}\n\n${body}`);
+  assert.match(looped, /Picture 2 \(from Shot 1\) aligns with the 7\.00-second mark/);
+  assert.equal(applyVideoPromptAlignment(looped, { loop: true, seconds: 7 }), looped);
+
+  const restored = applyVideoPromptAlignment(looped, { loop: false, seconds: 7 });
+  assert.equal(restored, current);
+});
+
+test('ループ時に先頭行が無ければ FL2VA の固定文を足す', () => {
+  const result = applyVideoPromptAlignment('integrated_multimodal_description: 静止したまま戻る。', { loop: true, seconds: 5.5 });
+  assert.match(result, /5\.50-second mark/);
+  assert.equal(applyVideoPromptAlignment('任意の文', { loop: false }), '任意の文');
+  assert.equal(applyVideoPromptAlignment('', { loop: true, seconds: 5 }), videoLoopPromptHeader(5));
+});
+
+test('ループ指定は API prompt の prompt 文と last_frame の両方を切り替える', () => {
+  const built = workflowToVideoPrompt(workflow, objectInfoFor(workflow, graph), {
+    prompt: videoLoopPromptHeader(5),
+    seed: 1,
+    filenamePrefix: 'test',
+    imageName: 'source.png',
+    seconds: 5,
+    loop: true,
+  });
+  const target = built.prompt[`${prefix}104`];
+  assert.equal(target.inputs.prompt, videoLoopPromptHeader(5));
+  assert.deepEqual(target.inputs.last_frame, ['136', 0]);
+  assert.equal(built.prompt[`${prefix}111`].inputs.value, 5);
 });
 
 test('last_frame のないワークフローではループ指定を拒否する', () => {

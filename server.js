@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import './lib/load-env.js'; // .env を読む (他の lib が env を読む前に実行する)
 import { estimateSleep, noteGenerationFinished } from './lib/sleep-estimate.js';
-import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, collectImage, isMockGenerator, sendWakeOnLan, submitImage, getDefaultPrompt, getDefaultSeed, submitVideoJob, collectVideoJob, getDefaultVideoPrompt, getDefaultVideoPromptParts, getDefaultVideoSeconds, assembleVideoPrompt, splitVideoPrompt } from './lib/generator.js';
+import { checkComfyuiHttp, checkServerStatus, comfyuiTarget, freeComfyMemoryIfIdle, collectImage, isMockGenerator, sendWakeOnLan, submitImage, getDefaultPrompt, getDefaultSeed, submitVideoJob, collectVideoJob, getDefaultVideoPrompt, getDefaultVideoPromptParts, getDefaultVideoSeconds, assembleVideoPrompt, splitVideoPrompt, applyVideoPromptAlignment } from './lib/generator.js';
 import { createGenerationJobQueue } from './lib/generation-job-queue.js';
 import { ensureAndWait, ensureStatus, isEnsureInProgress, launcherConfig, startEnsure } from './lib/comfyui-launcher.js';
 import { extendPcSleep, readPcSleep } from './lib/pc-power.js';
@@ -1173,12 +1173,12 @@ async function handleAnimate(res, body) {
     imageStem = path.basename(request.file, path.extname(request.file));
   }
 
+  const loop = body?.loop === true || body?.loop === 'true';
   const parts = videoPartsFromAnimateBody(body);
   const assembled = parts ? assembleVideoPrompt(parts) : '';
-  const prompt = assembled
+  const basePrompt = assembled
     || (typeof body?.prompt === 'string' && body.prompt.trim() ? body.prompt : '')
     || getDefaultVideoPrompt();
-  if (prompt.length > 20000) return json(res, 400, { error: 'prompt too long' });
 
   const defaultSeconds = getDefaultVideoSeconds();
   const rawSeconds = body?.seconds;
@@ -1188,7 +1188,8 @@ async function handleAnimate(res, body) {
   if (!Number.isFinite(seconds) || seconds < 1 || seconds > 15) {
     return json(res, 400, { error: 'seconds must be between 1 and 15' });
   }
-  const loop = body?.loop === true || body?.loop === 'true';
+  const prompt = applyVideoPromptAlignment(basePrompt, { loop, seconds });
+  if (prompt.length > 20000) return json(res, 400, { error: 'prompt too long' });
 
   const outDir = path.join(VIDEOS_DIR, request.character);
   fs.mkdirSync(outDir, { recursive: true });
