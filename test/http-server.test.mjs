@@ -519,18 +519,21 @@ test('生成はサーバー側キューに入り、完了をポーリングで�
   assert.equal(catalog.characters[0].generated.d1.length, 2);
 });
 
-test('動画を2回作ると別ファイルで残り、一覧と要約に両方出る', async () => {
-  const payload = JSON.stringify({
-    character: 'chara1',
-    dress: 'd1',
-    file: 'd1__2026-12-01T00-00-00-000-abcd1234.png',
-  });
+test('動画を2回作ると別ファイルで残り、一覧と要約に両方出る（ループ指定も残る）', async () => {
+  function payload(loop) {
+    return JSON.stringify({
+      character: 'chara1',
+      dress: 'd1',
+      file: 'd1__2026-12-01T00-00-00-000-abcd1234.png',
+      loop,
+    });
+  }
 
-  async function animateOnce() {
+  async function animateOnce(loop) {
     const created = await request(ctx.port, '/api/animate', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: payload,
+      body: payload(loop),
     });
     assert.equal(created.status, 202);
     const jobId = JSON.parse(created.body.toString('utf8')).job.id;
@@ -545,9 +548,13 @@ test('動画を2回作ると別ファイルで残り、一覧と要約に両方�
     throw new Error('動画ジョブが完了しませんでした');
   }
 
-  const first = await animateOnce();
-  const second = await animateOnce();
+  const first = await animateOnce(true);
+  const second = await animateOnce(false);
   assert.notEqual(first.result.file, second.result.file);
+  assert.equal(first.loop, true);
+  assert.equal(first.result.loop, true);
+  assert.equal(second.loop, false);
+  assert.equal(second.result.loop, false);
   for (const file of [first.result.file, second.result.file]) {
     assert.match(file, /^d1__2026-12-01T00-00-00-000-abcd1234__.*\.mp4\.txt$/);
     assert.ok(fs.existsSync(path.join(ctx.store, 'videos', 'chara1', file)), file);
@@ -559,6 +566,8 @@ test('動画を2回作ると別ファイルで残り、一覧と要約に両方�
   )).body.toString('utf8'));
   assert.equal(list.videos.length, 2);
   assert.deepEqual(new Set(list.videos.map((video) => video.file)), new Set([first.result.file, second.result.file]));
+  assert.equal(list.videos.find((video) => video.file === first.result.file)?.loop, true);
+  assert.equal(list.videos.find((video) => video.file === second.result.file)?.loop, undefined);
 
   const summary = JSON.parse((await request(
     ctx.port,

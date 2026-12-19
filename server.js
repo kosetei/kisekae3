@@ -66,6 +66,7 @@ function publicVideoJob(job) {
     dress: job.dress,
     sourceFile: job.sourceFile,
     seconds: job.seconds ?? null,
+    loop: Boolean(job.loop),
     status: job.status,
     promptId: job.promptId || null,
     createdAt: job.createdAt,
@@ -98,6 +99,7 @@ function enqueueVideoJob(payload) {
   const existing = videoJobs.find((j) => j.status !== 'failed' && j.status !== 'cancelled'
     && j.character === payload.character && j.dress === payload.dress && j.sourceFile === payload.sourceFile
     && Number(j.seconds ?? 5) === Number(payload.seconds ?? 5)
+    && Boolean(j.loop) === Boolean(payload.loop)
     && String(j.generatorJob?.prompt ?? '') === String(payload.generatorJob?.prompt ?? ''));
   if (existing && (existing.status === 'queued' || existing.status === 'running')) {
     return { job: publicVideoJob(existing), duplicate: true };
@@ -208,6 +210,7 @@ function finalizeVideoJob(job, result) {
     promptId: result.promptId || job.promptId || null,
     mock: Boolean(result.mock),
     ...(job.sourceKind ? { sourceKind: job.sourceKind } : {}),
+    ...(job.loop ? { loop: true } : {}),
   });
   // keep latest 10 per source
   meta[key] = uniqueVideoItems(meta[key].slice(0, 10));
@@ -218,6 +221,7 @@ function finalizeVideoJob(job, result) {
   return {
     status: 'generated',
     mock: Boolean(result.mock),
+    loop: Boolean(job.loop),
     promptId: result.promptId || job.promptId || null,
     file: result.file,
     url: storeUrl(['videos', job.character, result.file], filePath),
@@ -1184,6 +1188,7 @@ async function handleAnimate(res, body) {
   if (!Number.isFinite(seconds) || seconds < 1 || seconds > 15) {
     return json(res, 400, { error: 'seconds must be between 1 and 15' });
   }
+  const loop = body?.loop === true || body?.loop === 'true';
 
   const outDir = path.join(VIDEOS_DIR, request.character);
   fs.mkdirSync(outDir, { recursive: true });
@@ -1195,6 +1200,7 @@ async function handleAnimate(res, body) {
     imageStem,
     prompt,
     seconds,
+    loop,
   };
 
   const { job, duplicate } = enqueueVideoJob({
@@ -1203,6 +1209,7 @@ async function handleAnimate(res, body) {
     sourceFile: request.file,
     sourceKind: isCharacterSource ? 'character' : undefined,
     seconds,
+    loop,
     outDir,
     generatorJob,
   });

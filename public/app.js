@@ -9,6 +9,7 @@ const pageNavLinks = [
 ];
 const savedCharacterLayout = localStorage.getItem('kisekae3-character-layout');
 const savedDressFilter = localStorage.getItem('kisekae3-dress-filter');
+const savedVideoLoop = localStorage.getItem('kisekae3-video-loop') === '1';
 const savedClothesSort = window.ClothesSort
   ? window.ClothesSort.loadSort(localStorage)
   : 'default';
@@ -70,6 +71,7 @@ const state = {
   imageActionBusy: false,
   videoBusy: false,
   videoSeconds: 5,
+  videoLoop: savedVideoLoop,
   videoJobs: [], // /api/animate-jobs snapshot
   videoSummary: {}, // sourceFile -> video count for current character
   videoList: {}, // key: sourceFile -> videos[]
@@ -1849,6 +1851,7 @@ function renderCharacterView() {
             <label for="video-seconds-manager">動画の長さ（秒）</label>
             <input id="video-seconds-manager" type="number" min="1" max="15" step="1" value="${esc(state.videoSeconds)}" style="width:5em;" />
             <span>（1〜15秒、既定 5秒）</span>
+            <label for="video-loop-manager" style="margin-left:12px;"><input id="video-loop-manager" type="checkbox" ${state.videoLoop ? 'checked' : ''} /> ループ動画にする（先頭と末尾を同じ絵に）</label>
           </div>
           ${generatedTotal ? `<div class="generated-image-grid">
             ${versions.map((version, index) => `
@@ -1871,8 +1874,9 @@ function renderCharacterView() {
                   const count = vids.length || (state.videoSummary[version.file] || 0);
                   const job = videoJobForFile(char.id, version.file);
                   const parts = [];
-                  if (job?.status === 'running') parts.push(`<span class="badge" style="background:#7a4b00;color:#fff;">動画生成中${job.seconds ? ` ${esc(job.seconds)}秒` : ''}</span>`);
-                  else if (job?.status === 'queued') parts.push(`<span class="badge" style="background:#555;color:#fff;">動画待ち${job.seconds ? ` ${esc(job.seconds)}秒` : ''}</span>`);
+                  const jobLabel = `${job?.seconds ? ` ${esc(job.seconds)}秒` : ''}${job?.loop ? '・ループ' : ''}`;
+                  if (job?.status === 'running') parts.push(`<span class="badge" style="background:#7a4b00;color:#fff;">動画生成中${jobLabel}</span>`);
+                  else if (job?.status === 'queued') parts.push(`<span class="badge" style="background:#555;color:#fff;">動画待ち${jobLabel}</span>`);
                   else if (job?.status === 'failed') parts.push('<span class="badge" style="background:#8a2a2a;color:#fff;">動画失敗</span>');
                   if (count > 0) parts.push(`<span class="badge" style="background:#1f6a3a;color:#fff;">動画あり ${count}件</span>`);
                   const viewer = videoViewerHtml(version.file, vids, char.stageVideo?.[sel]);
@@ -1921,6 +1925,8 @@ function renderCharacterView() {
           ${sel && sel !== CHARACTER_DRESS_ID ? `<button id="regenerate-selected" ${versions.length && generation.canPress ? '' : 'disabled'} ${generation.reason ? 'aria-describedby="generation-unavailable"' : ''}>選択中を再生成</button>` : ''}
           <label class="hint" for="video-seconds" style="margin-left:8px;">動画秒数</label>
           <input id="video-seconds" type="number" min="1" max="15" step="1" value="${esc(state.videoSeconds)}" style="width:5em;" />
+          <input id="video-loop" type="checkbox" ${state.videoLoop ? 'checked' : ''} />
+          <label class="hint" for="video-loop">ループ動画</label>
           <button id="animate-selected" ${sel && versions.length ? '' : 'disabled'}>選択中の画像を動画にする</button>
           <span id="status" role="status">${esc(state.status)}</span>
           ${queueControlsHtml()}
@@ -2219,6 +2225,20 @@ function renderCharacterView() {
   };
   bindVideoSeconds('video-seconds');
   bindVideoSeconds('video-seconds-manager');
+
+  const bindVideoLoop = (id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('change', (event) => {
+      state.videoLoop = Boolean(event.target.checked);
+      localStorage.setItem('kisekae3-video-loop', state.videoLoop ? '1' : '0');
+      const otherId = id === 'video-loop' ? 'video-loop-manager' : 'video-loop';
+      const other = document.getElementById(otherId);
+      if (other) other.checked = state.videoLoop;
+    });
+  };
+  bindVideoLoop('video-loop');
+  bindVideoLoop('video-loop-manager');
 
   const animateSelectedBtn = document.getElementById('animate-selected');
   if (animateSelectedBtn && !animateSelectedBtn.disabled) {
@@ -2786,7 +2806,7 @@ async function animateGeneratedImage(file) {
   const parts = assembleVideoPrompt(state.videoParts)
     ? cloneVideoParts(state.videoParts)
     : cloneVideoParts(state.defaultVideoParts);
-  setStatus(`動画生成を要求中…（${seconds}秒）`);
+  setStatus(`動画生成を要求中…（${seconds}秒${state.videoLoop ? '・ループ' : ''}）`);
   renderCharacterView();
   try {
     const res = await fetch('/api/animate', {
@@ -2797,6 +2817,7 @@ async function animateGeneratedImage(file) {
         dress,
         file,
         seconds,
+        loop: state.videoLoop,
         description: parts.description,
         soundscape: parts.soundscape,
         music: parts.music,
