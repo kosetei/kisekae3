@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { applyVideoPromptAlignment, connectVideoLoopInput, videoLoopPromptHeader, workflowToVideoPrompt } from '../lib/generator.js';
+import { applyVideoPromptAlignment, connectVideoLoopInput, videoEffectiveFrames, videoEffectiveSeconds, videoLoopPromptHeader, workflowToVideoPrompt } from '../lib/generator.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const workflow = JSON.parse(fs.readFileSync(path.join(ROOT, 'workflows', 'fast_h3_i2v.json'), 'utf8'));
@@ -38,12 +38,23 @@ function objectInfoFor(workflow, graph) {
   return info;
 }
 
-test('ループ時は先頭行を FL2VA の固定文に差し替え、長さを2桁で書く', () => {
+test('実効秒数は workflow の 17k+5 フレームグリッドに合わせる', () => {
+  assert.equal(videoEffectiveFrames(5), 124);
+  assert.equal(videoEffectiveSeconds(5).toFixed(2), '5.17');
+  assert.equal(videoEffectiveFrames(7), 175);
+  assert.equal(videoEffectiveSeconds(7).toFixed(2), '7.29');
+  assert.equal(videoEffectiveFrames(8), 192);
+  assert.equal(videoEffectiveSeconds(8).toFixed(2), '8.00');
+  assert.equal(videoEffectiveFrames(1), 39);
+  assert.equal(videoEffectiveFrames(undefined), 124);
+});
+
+test('ループ時は先頭行を FL2VA の固定文に差し替え、実効長を2桁で書く', () => {
   const body = 'integrated_multimodal_description: [Shot 1] 同じ絵に戻る。';
   const current = `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n${body}`;
   const looped = applyVideoPromptAlignment(current, { loop: true, seconds: 7 });
   assert.equal(looped, `${videoLoopPromptHeader(7)}\n\n${body}`);
-  assert.match(looped, /Picture 2 \(from Shot 1\) aligns with the 7\.00-second mark/);
+  assert.match(looped, /Picture 2 \(from Shot 1\) aligns with the 7\.29-second mark/);
   assert.equal(applyVideoPromptAlignment(looped, { loop: true, seconds: 7 }), looped);
 
   const restored = applyVideoPromptAlignment(looped, { loop: false, seconds: 7 });
@@ -52,7 +63,7 @@ test('ループ時は先頭行を FL2VA の固定文に差し替え、長さを2
 
 test('ループ時に先頭行が無ければ FL2VA の固定文を足す', () => {
   const result = applyVideoPromptAlignment('integrated_multimodal_description: 静止したまま戻る。', { loop: true, seconds: 5.5 });
-  assert.match(result, /5\.50-second mark/);
+  assert.match(result, /5\.88-second mark/);
   assert.equal(applyVideoPromptAlignment('任意の文', { loop: false }), '任意の文');
   assert.equal(applyVideoPromptAlignment('', { loop: true, seconds: 5 }), videoLoopPromptHeader(5));
 });
