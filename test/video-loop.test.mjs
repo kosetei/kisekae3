@@ -68,7 +68,7 @@ test('ループ指定は API prompt の prompt 文と last_frame の両方を切
   });
   const target = built.prompt[`${prefix}104`];
   assert.equal(target.inputs.prompt, videoLoopPromptHeader(5));
-  assert.deepEqual(target.inputs.last_frame, ['136', 0]);
+  assert.deepEqual(target.inputs.last_frame, ['142', 0]);
   assert.equal(built.prompt[`${prefix}111`].inputs.value, 5);
 });
 
@@ -78,4 +78,33 @@ test('last_frame のないワークフローではループ指定を拒否する
     definitions: { subgraphs: [{ id: 'g', inputs: [], links: [], nodes: [], inputNode: { id: -10 } }] },
   };
   assert.throws(() => connectVideoLoopInput(apiNodes(), empty, 136), /last_frame/);
+});
+
+test('ループ時はキャンバスと同じサイズにリサイズした画像を先頭と末尾の両方へ渡す', () => {
+  const built = workflowToVideoPrompt(workflow, objectInfoFor(workflow, graph), {
+    prompt: 'test',
+    seed: 1,
+    filenamePrefix: 'test',
+    imageName: 'source.png',
+    seconds: 5,
+    loop: true,
+  });
+  const target = built.prompt[`${prefix}104`];
+  assert.deepEqual(target.inputs.first_frame, ['142', 0]);
+  assert.deepEqual(target.inputs.last_frame, ['142', 0]);
+  assert.equal(built.prompt['136'].inputs.image, 'source.png');
+  assert.deepEqual(built.prompt['142'].inputs.image, ['136', 0]);
+});
+
+test('ループなしでは先頭を生画像のままにする', () => {
+  const built = workflowToVideoPrompt(workflow, objectInfoFor(workflow, graph), {
+    prompt: 'test',
+    seed: 1,
+    filenamePrefix: 'test',
+    imageName: 'source.png',
+    seconds: 5,
+  });
+  const target = built.prompt[`${prefix}104`];
+  assert.deepEqual(target.inputs.first_frame, ['136', 0]);
+  assert.equal(target.inputs.last_frame, undefined);
 });
