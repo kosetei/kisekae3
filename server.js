@@ -67,6 +67,7 @@ function publicVideoJob(job) {
     sourceFile: job.sourceFile,
     seconds: job.seconds ?? null,
     loop: Boolean(job.loop),
+    seed: job.generatorJob?.seed ?? null,
     status: job.status,
     promptId: job.promptId || null,
     createdAt: job.createdAt,
@@ -100,6 +101,7 @@ function enqueueVideoJob(payload) {
     && j.character === payload.character && j.dress === payload.dress && j.sourceFile === payload.sourceFile
     && Number(j.seconds ?? 5) === Number(payload.seconds ?? 5)
     && Boolean(j.loop) === Boolean(payload.loop)
+    && (j.generatorJob?.seed ?? null) === (payload.generatorJob?.seed ?? null)
     && String(j.generatorJob?.prompt ?? '') === String(payload.generatorJob?.prompt ?? ''));
   if (existing && (existing.status === 'queued' || existing.status === 'running')) {
     return { job: publicVideoJob(existing), duplicate: true };
@@ -211,6 +213,8 @@ function finalizeVideoJob(job, result) {
     mock: Boolean(result.mock),
     ...(job.sourceKind ? { sourceKind: job.sourceKind } : {}),
     ...(job.loop ? { loop: true } : {}),
+    ...(job.generatorJob?.seed !== undefined && job.generatorJob.seed !== null
+      ? { seed: job.generatorJob.seed } : {}),
   });
   // keep latest 10 per source
   meta[key] = uniqueVideoItems(meta[key].slice(0, 10));
@@ -222,6 +226,8 @@ function finalizeVideoJob(job, result) {
     status: 'generated',
     mock: Boolean(result.mock),
     loop: Boolean(job.loop),
+    ...(job.generatorJob?.seed !== undefined && job.generatorJob.seed !== null
+      ? { seed: job.generatorJob.seed } : {}),
     promptId: result.promptId || job.promptId || null,
     file: result.file,
     url: storeUrl(['videos', job.character, result.file], filePath),
@@ -1188,6 +1194,13 @@ async function handleAnimate(res, body) {
   if (!Number.isFinite(seconds) || seconds < 1 || seconds > 15) {
     return json(res, 400, { error: 'seconds must be between 1 and 15' });
   }
+  const rawSeed = body?.seed;
+  const seed = rawSeed === undefined || rawSeed === null || rawSeed === ''
+    ? undefined
+    : Number(rawSeed);
+  if (seed !== undefined && (!Number.isSafeInteger(seed) || seed < 0)) {
+    return json(res, 400, { error: 'seed must be a non-negative safe integer' });
+  }
   const prompt = applyVideoPromptAlignment(basePrompt, { loop, seconds });
   if (prompt.length > 20000) return json(res, 400, { error: 'prompt too long' });
 
@@ -1202,6 +1215,7 @@ async function handleAnimate(res, body) {
     prompt,
     seconds,
     loop,
+    ...(seed !== undefined ? { seed } : {}),
   };
 
   const { job, duplicate } = enqueueVideoJob({

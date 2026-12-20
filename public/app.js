@@ -72,6 +72,8 @@ const state = {
   videoBusy: false,
   videoSeconds: 5,
   videoLoop: savedVideoLoop,
+  videoSeed: '',
+  videoSeedRandom: false,
   videoJobs: [], // /api/animate-jobs snapshot
   videoSummary: {}, // sourceFile -> video count for current character
   videoList: {}, // key: sourceFile -> videos[]
@@ -1852,6 +1854,9 @@ function renderCharacterView() {
             <input id="video-seconds-manager" type="number" min="1" max="15" step="1" value="${esc(state.videoSeconds)}" style="width:5em;" />
             <span>（1〜15秒、既定 5秒）</span>
             <label for="video-loop-manager" style="margin-left:12px;"><input id="video-loop-manager" type="checkbox" ${state.videoLoop ? 'checked' : ''} /> ループ動画にする（先頭と末尾を同じ絵に）</label>
+            <label for="video-seed-manager" style="margin-left:12px;">動画シード</label>
+            <input id="video-seed-manager" type="number" min="0" max="9007199254740991" step="1" value="${esc(state.videoSeed)}" placeholder="既定(JSON)" style="width:9em;" ${state.videoSeedRandom ? 'disabled' : ''} />
+            <label for="video-seed-random-manager" style="margin-left:6px;"><input id="video-seed-random-manager" type="checkbox" ${state.videoSeedRandom ? 'checked' : ''} /> 生成ごとにランダム</label>
           </div>
           ${generatedTotal ? `<div class="generated-image-grid">
             ${versions.map((version, index) => `
@@ -1927,6 +1932,10 @@ function renderCharacterView() {
           <input id="video-seconds" type="number" min="1" max="15" step="1" value="${esc(state.videoSeconds)}" style="width:5em;" />
           <input id="video-loop" type="checkbox" ${state.videoLoop ? 'checked' : ''} />
           <label class="hint" for="video-loop">ループ動画</label>
+          <label class="hint" for="video-seed" style="margin-left:8px;">動画シード</label>
+          <input id="video-seed" type="number" min="0" max="9007199254740991" step="1" value="${esc(state.videoSeed)}" placeholder="既定(JSON)" style="width:9em;" ${state.videoSeedRandom ? 'disabled' : ''} />
+          <input id="video-seed-random" type="checkbox" ${state.videoSeedRandom ? 'checked' : ''} />
+          <label class="hint" for="video-seed-random">生成ごとにランダム</label>
           <button id="animate-selected" ${sel && versions.length ? '' : 'disabled'}>選択中の画像を動画にする</button>
           <span id="status" role="status">${esc(state.status)}</span>
           ${queueControlsHtml()}
@@ -2194,9 +2203,7 @@ function renderCharacterView() {
     updateLoraButtons();
   });
   document.getElementById('randomize-seed').addEventListener('click', () => {
-    const values = new Uint32Array(2);
-    crypto.getRandomValues(values);
-    state.seed = (values[0] & 0x1fffff) * 0x100000000 + values[1];
+    state.seed = randomSafeSeed();
     renderCharacterView();
   });
   const allBtn = document.getElementById('generate-all');
@@ -2239,6 +2246,28 @@ function renderCharacterView() {
   };
   bindVideoLoop('video-loop');
   bindVideoLoop('video-loop-manager');
+
+  const bindVideoSeedControls = (id, randomId) => {
+    const input = document.getElementById(id);
+    const random = document.getElementById(randomId);
+    if (!input || !random) return;
+    input.addEventListener('input', (event) => {
+      state.videoSeed = event.target.value;
+      const other = document.getElementById(id === 'video-seed' ? 'video-seed-manager' : 'video-seed');
+      if (other) other.value = state.videoSeed;
+    });
+    random.addEventListener('change', (event) => {
+      state.videoSeedRandom = Boolean(event.target.checked);
+      const otherRandom = document.getElementById(randomId === 'video-seed-random' ? 'video-seed-random-manager' : 'video-seed-random');
+      if (otherRandom) otherRandom.checked = state.videoSeedRandom;
+      const otherInput = document.getElementById(id === 'video-seed' ? 'video-seed-manager' : 'video-seed');
+      for (const seedInput of [input, otherInput]) {
+        if (seedInput) seedInput.disabled = state.videoSeedRandom;
+      }
+    });
+  };
+  bindVideoSeedControls('video-seed', 'video-seed-random');
+  bindVideoSeedControls('video-seed-manager', 'video-seed-random-manager');
 
   const animateSelectedBtn = document.getElementById('animate-selected');
   if (animateSelectedBtn && !animateSelectedBtn.disabled) {
@@ -2798,15 +2827,29 @@ function applyGenerationSettings() {
   renderCharacterView();
 }
 
+function randomSafeSeed() {
+  const values = new Uint32Array(2);
+  crypto.getRandomValues(values);
+  return (values[0] & 0x1fffff) * 0x100000000 + values[1];
+}
+
 async function animateGeneratedImage(file) {
   const character = state.currentCharacter;
   const dress = state.selectedDress;
   if (!character || !dress || !file) return;
   const seconds = Number.isFinite(Number(state.videoSeconds)) ? Math.min(15, Math.max(1, Math.round(Number(state.videoSeconds)))) : 5;
+  const rawVideoSeed = String(state.videoSeed).trim();
+  const videoSeed = state.videoSeedRandom
+    ? randomSafeSeed()
+    : rawVideoSeed === '' ? undefined : Number(rawVideoSeed);
+  if (videoSeed !== undefined && (!Number.isSafeInteger(videoSeed) || videoSeed < 0)) {
+    setStatus('動画シードは0以上の整数を入力してください');
+    return;
+  }
   const parts = assembleVideoPrompt(state.videoParts)
     ? cloneVideoParts(state.videoParts)
     : cloneVideoParts(state.defaultVideoParts);
-  setStatus(`動画生成を要求中…（${seconds}秒${state.videoLoop ? '・ループ' : ''}）`);
+  setStatus(`動画生成を要求中…（${seconds}秒${state.videoLoop ? '・ループ' : ''}${videoSeed !== undefined ? `・シード${videoSeed}` : ''}）`);
   renderCharacterView();
   try {
     const res = await fetch('/api/animate', {
@@ -2818,6 +2861,7 @@ async function animateGeneratedImage(file) {
         file,
         seconds,
         loop: state.videoLoop,
+        ...(videoSeed !== undefined ? { seed: videoSeed } : {}),
         description: parts.description,
         soundscape: parts.soundscape,
         music: parts.music,

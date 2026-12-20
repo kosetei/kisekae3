@@ -83,6 +83,22 @@ test('ループ指定は API prompt の prompt 文と last_frame の両方を切
   assert.equal(built.prompt[`${prefix}111`].inputs.value, 5);
 });
 
+test('動画シードを指定したときだけ workflow の noise_seed を上書きする', () => {
+  const info = objectInfoFor(workflow, graph);
+  const noiseId = `${prefix}15`;
+  const base = {
+    prompt: videoLoopPromptHeader(5),
+    filenamePrefix: 'seed-test',
+    imageName: 'source.png',
+    seconds: 5,
+    loop: false,
+  };
+  const fixed = workflowToVideoPrompt(workflow, info, base);
+  assert.equal(fixed.prompt[noiseId].inputs.noise_seed, 793369680225544);
+  const overridden = workflowToVideoPrompt(workflow, info, { ...base, seed: 12345 });
+  assert.equal(overridden.prompt[noiseId].inputs.noise_seed, 12345);
+});
+
 test('last_frame のないワークフローではループ指定を拒否する', () => {
   const empty = {
     nodes: [{ id: 1, type: 'g', inputs: [] }],

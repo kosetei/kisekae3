@@ -576,6 +576,77 @@ test('動画を2回作ると別ファイルで残り、一覧と要約に両方�
   assert.equal(summary.byFile['d1__2026-12-01T00-00-00-000-abcd1234.png'], 2);
 });
 
+test('動画シードは指定でき、未指定なら上書きせず、別シードは重複扱いしない', async () => {
+  const sourceFile = 'd1__2026-12-01T00-00-00-000-seed-test.png';
+  fs.copyFileSync(
+    path.join(ctx.store, 'clothes', 'd1.jpg'),
+    path.join(ctx.store, 'generated', 'chara1', sourceFile),
+  );
+  const base = {
+    character: 'chara1',
+    dress: 'd1',
+    file: sourceFile,
+    seconds: 5,
+    loop: false,
+  };
+
+  async function animate(extra = {}) {
+    return request(ctx.port, '/api/animate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...base, ...extra }),
+    });
+  }
+
+  async function waitDone(jobId) {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const res = await request(ctx.port, '/api/animate-jobs');
+      const snapshot = JSON.parse(res.body.toString('utf8'));
+      const done = snapshot.jobs.find((job) => job.id === jobId && job.status === 'completed');
+      if (done) return done;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error('動画ジョブが完了しませんでした');
+  }
+
+  for (const seed of [-1, 1.5, 'abc', 9007199254740992]) {
+    const res = await animate({ seed });
+    assert.equal(res.status, 400, `seed=${seed} は拒否されるべき`);
+  }
+
+  const fixed = await animate();
+  assert.equal(fixed.status, 202);
+  const fixedJob = JSON.parse(fixed.body.toString('utf8')).job;
+  assert.equal(fixedJob.seed, null);
+  const fixedDone = await waitDone(fixedJob.id);
+  assert.equal(fixedDone.result.seed, undefined);
+
+  const first = await animate({ seed: 12345 });
+  assert.equal(first.status, 202);
+  const firstJob = JSON.parse(first.body.toString('utf8')).job;
+  assert.equal(firstJob.seed, 12345);
+  const firstDone = await waitDone(firstJob.id);
+  assert.equal(firstDone.result.seed, 12345);
+
+  const second = await animate({ seed: 67890 });
+  assert.equal(second.status, 202, 'シードが違うだけなら重複扱いしない');
+  const secondJob = JSON.parse(second.body.toString('utf8')).job;
+  assert.equal(secondJob.seed, 67890);
+  const secondDone = await waitDone(secondJob.id);
+  assert.equal(secondDone.result.seed, 67890);
+
+  const list = JSON.parse((await request(
+    ctx.port,
+    `/api/videos?character=chara1&file=${encodeURIComponent(sourceFile)}`,
+  )).body.toString('utf8'));
+  assert.equal(list.videos.length, 3);
+  const byFile = new Map(list.videos.map((video) => [video.file, video]));
+  assert.equal(byFile.get(fixedDone.result.file)?.seed, undefined);
+  assert.equal(byFile.get(firstDone.result.file)?.seed, 12345);
+  assert.equal(byFile.get(secondDone.result.file)?.seed, 67890);
+});
+
 test('サムネ動画を選んで保存し、解除するとカタログの stageVideo に反映される', async () => {
   const sourceFile = 'd1__2026-12-01T00-00-00-000-abcd1234.png';
   const list = JSON.parse((await request(
@@ -666,8 +737,8 @@ test('着替えなし（キャラの元画像）からも動画を作れ、服�
   const catalog = JSON.parse((await request(ctx.port, '/api/catalog')).body.toString('utf8'));
   const chara1 = catalog.characters.find((c) => c.id === 'chara1');
   const dressD1 = catalog.clothes.find((d) => d.id === 'd1');
-  assert.equal(chara1.videoCount, 4);
-  assert.equal(dressD1.videoCount, 2);
+  assert.equal(chara1.videoCount, 7);
+  assert.equal(dressD1.videoCount, 5);
 
   const older = list.videos[1];
   const saved = await request(ctx.port, '/api/video-selection', {
